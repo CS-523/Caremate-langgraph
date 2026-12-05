@@ -1,0 +1,28 @@
+# Cloned editable third-party repositories (managed in their own git repos)
+third_party/
+
+# Local vector database & runtime data
+qdrant_storage/
+data/
+logs/
+*.jsonl
+
+# Python caches & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Framework / tool runtime artifacts
+.chainlit/
+.files/
+.crawl4ai/
+
+# Secrets & environment variables
+.env
+.env.*
+
+# OS / editor junk
+.DS_Store
+Thumbs.db
