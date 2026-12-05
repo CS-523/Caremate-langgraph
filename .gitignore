@@ -26,3 +26,7 @@ __pycache__/
 # OS / editor junk
 .DS_Store
 Thumbs.db
+
+# Node / frontend build artifacts
+node_modules/
+dist/

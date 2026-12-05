@@ -1,0 +1,24 @@
+# CareMate 在线应用环境依赖 (Python 3.11)
+# 安装命令: pip install -r requirements-app.txt
+
+# 本地可编辑源码（需先按 README.md 克隆至 third_party/）
+-e ./third_party/langgraph/libs/langgraph
+-e ./third_party/crawl4ai
+
+# 应用框架与检索/联网组件
+chainlit==2.12.0
+qdrant-client==1.20.0
+openai==3.65.0
+langchain-openai==1.8.7
+requests==2.34.2
+ddgs==9.16.1
+tavily-python==0.8.5
+trafilatura==2.4.0
+
+# 锁定 OpenTelemetry 版本，兼容 chainlit / traceloop-sdk
+opentelemetry-api==1.44.0
+opentelemetry-sdk==1.44.0
+opentelemetry-semantic-conventions==0.65b0
+opentelemetry-exporter-otlp-proto-grpc==1.44.0
+opentelemetry-exporter-otlp-proto-http==1.44.0
+opentelemetry-exporter-otlp-common==0.65b0

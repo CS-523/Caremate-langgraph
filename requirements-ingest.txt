@@ -1,0 +1,19 @@
+# CareMate 离线数据处理环境依赖 (Python 3.11, CUDA 12.4)
+# 安装命令: pip install -r requirements-ingest.txt
+
+--extra-index-url https://download.pytorch.org/whl/cu124
+
+# 本地可编辑源码（需先按 README.md 克隆至 third_party/）
+-e ./third_party/FunASR
+-e ./third_party/PySceneDetect
+-e ./third_party/yt-dlp
+
+# 深度学习与音频（匹配 CUDA 12.4）
+torch==2.6.0+cu124
+torchaudio==2.6.0+cu124
+
+# 无头容器适配 OpenCV（替代依赖 libGL.so.1 的 opencv-python）
+opencv-python-headless==5.1.0.95
+
+# 离线爬虫框架（用于运行 crawler/ 下的 care_spider）
+Scrapy==2.20.0
