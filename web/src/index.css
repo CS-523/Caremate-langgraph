@@ -1,0 +1,59 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Plus Jakarta Sans", "Noto Sans SC", system-ui, sans-serif;
+  --font-sans: "DM Sans", "Noto Sans SC", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-canvas: #F7F5F0;
+  --color-surface: #FFFFFF;
+  --color-sidebar: #EFECE5;
+  --color-subtle: #F3F0E8;
+  --color-hairline: #E2DDD3;
+  --color-ink: #1B2420;
+  --color-ink-muted: #5A6760;
+  --color-moss: #1E4D3B;
+  --color-moss-hover: #163B2D;
+  --color-aqua: #0F6B73;
+  --color-aqua-hover: #0B555C;
+}
+
+@layer base {
+  html,
+  body {
+    font-family: var(--font-sans);
+    background-color: #F7F5F0;
+    color: #1B2420;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle custom scrollbars for natural parchment surfaces */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #D5CFC4;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #B9B1A2;
+}

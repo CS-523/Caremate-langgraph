@@ -3,7 +3,7 @@ third_party/
 
 # Local vector database & runtime data
 qdrant_storage/
-data/
+/data/
 logs/
 *.jsonl
 
@@ -22,6 +22,7 @@ __pycache__/
 # Secrets & environment variables
 .env
 .env.*
+runtime_settings.json
 
 # OS / editor junk
 .DS_Store

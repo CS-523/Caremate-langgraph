@@ -1,0 +1,6 @@
+{
+  "name": "CareMate — 水族与花草多模态 RAG Agent 养护工作台",
+  "description": "面向 CS-523/CareMate 自部署小模型后端的自然生态多模态 RAG 工作台，整合图文诊断、B站与贴吧实时检索、书籍拆书灌库及可视化系统配置。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
