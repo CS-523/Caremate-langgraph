@@ -252,6 +252,32 @@ async def delete_kb_item(collection: str, item_id: str) -> Dict[str, Any]:
     return {"ok": True}
 
 
+def _extract_epub_text(raw_bytes: bytes) -> str:
+    """Extract readable text from an EPUB (ZIP of XHTML/HTML chapters)."""
+    import io as _io
+    import re as _re
+    import zipfile
+    from bs4 import BeautifulSoup
+
+    parts: List[str] = []
+    with zipfile.ZipFile(_io.BytesIO(raw_bytes)) as zf:
+        html_names = sorted(
+            n
+            for n in zf.namelist()
+            if n.lower().endswith((".xhtml", ".html", ".htm"))
+            and "nav" not in n.lower()
+        )
+        for name in html_names:
+            raw_html = zf.read(name).decode("utf-8", errors="replace")
+            soup = BeautifulSoup(raw_html, "html.parser")
+            for tag in soup(["script", "style"]):
+                tag.decompose()
+            txt = _re.sub(r"\n{3,}", "\n\n", soup.get_text("\n")).strip()
+            if txt:
+                parts.append(txt)
+    return "\n\n".join(parts).strip()
+
+
 @app.post("/api/kb/upload-book")
 async def upload_book(
     file: UploadFile = File(...),
@@ -264,8 +290,29 @@ async def upload_book(
     raw_bytes = await file.read()
     job_id = f"job-{uuid.uuid4().hex[:10]}"
 
-    if ext in (".txt", ".md", ".srt"):
-        text = raw_bytes.decode("utf-8", errors="replace")
+    if ext in (".txt", ".md", ".srt", ".pdf", ".epub"):
+        if ext == ".pdf":
+            import io as _io
+            from pypdf import PdfReader
+
+            reader = PdfReader(_io.BytesIO(raw_bytes))
+            text = "\n\n".join(
+                (page.extract_text() or "").strip() for page in reader.pages
+            ).strip()
+            if not text:
+                raise HTTPException(
+                    status_code=400,
+                    detail="该 PDF 未提取到纯文本（可能是扫描版 PDF），请先开启/使用离线 MinerU OCR 解析。",
+                )
+        elif ext == ".epub":
+            text = _extract_epub_text(raw_bytes)
+            if not text:
+                raise HTTPException(
+                    status_code=400,
+                    detail="该 EPUB 未提取到有效正文文本。",
+                )
+        else:
+            text = raw_bytes.decode("utf-8", errors="replace")
         items = await asyncio.to_thread(
             kb_store.add_chunks,
             Path(filename).stem,

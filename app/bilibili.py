@@ -54,6 +54,49 @@ def _headers(cookie: str = "") -> Dict[str, str]:
     return h
 
 
+def _search_bili_via_ddgs(keyword: str, domain: str) -> List[Dict[str, Any]]:
+    """Fallback Bilibili video search via DDGS when Bilibili API returns HTTP 412."""
+    try:
+        from ddgs import DDGS
+
+        raw = list(DDGS().text(f"site:bilibili.com/video {keyword}", max_results=10))
+    except Exception:
+        return []
+
+    items: List[Dict[str, Any]] = []
+    seen_bvid = set()
+    for row in raw:
+        url = str(row.get("href") or "")
+        m = re.search(r"/(BV[0-9A-Za-z]+)", url)
+        if not m:
+            continue
+        bvid = m.group(1)
+        if bvid in seen_bvid:
+            continue
+        seen_bvid.add(bvid)
+        title = str(row.get("title") or bvid).replace("_哔哩哔哩_bilibili", "").strip()
+        snippet = str(row.get("body") or title)
+        inferred = (
+            domain
+            if domain in ("fish", "flower")
+            else ("fish" if any(k in title + snippet for k in ("鱼", "缸", "过滤", "水草")) else "flower")
+        )
+        items.append(
+            {
+                "id": f"bili-{bvid}",
+                "platform": "bilibili",
+                "platformLabel": "Bilibili",
+                "title": title,
+                "url": f"https://www.bilibili.com/video/{bvid}",
+                "author": "B站UP主",
+                "snippet": snippet,
+                "domain": inferred,
+                "bvid": bvid,
+            }
+        )
+    return items
+
+
 def search_bilibili_videos(
     keyword: str, order: str = "totalrank", domain: str = "auto", cookie: str = ""
 ) -> Dict[str, Any]:
@@ -69,13 +112,20 @@ def search_bilibili_videos(
         resp = requests.get(
             url, params=params, headers=_headers(cookie), timeout=10
         )
-        data = resp.json()
-        code = data.get("code", -1)
+        data = _safe_json(resp)
+        code = data.get("code", -1) if data else -1
         if code != 0:
+            ddgs_items = _search_bili_via_ddgs(keyword, domain)
+            if ddgs_items:
+                return {
+                    "items": ddgs_items,
+                    "channel": "ddgs_bilibili_fallback",
+                    "note": f"B站游客接口受限 (HTTP {resp.status_code})，已自动通过 DDGS 检索到 {len(ddgs_items)} 条 B站视频",
+                }
             return {
                 "items": [],
                 "channel": "bilibili_api",
-                "note": f"B站接口返回 code={code}（{data.get('message', '可能需要登录 Cookie')}）",
+                "note": f"B站接口返回 HTTP {resp.status_code}（建议点击右上角扫码登录 B站）",
             }
         raw_list = data.get("data", {}).get("result") or []
         items: List[Dict[str, Any]] = []
@@ -111,6 +161,13 @@ def search_bilibili_videos(
             )
         return {"items": items, "channel": "bilibili_api"}
     except Exception as exc:
+        ddgs_items = _search_bili_via_ddgs(keyword, domain)
+        if ddgs_items:
+            return {
+                "items": ddgs_items,
+                "channel": "ddgs_bilibili_fallback",
+                "note": f"B站直连受限，已通过 DDGS 检索到 {len(ddgs_items)} 条视频",
+            }
         return {
             "items": [],
             "channel": "bilibili_api",
