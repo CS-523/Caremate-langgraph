@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import math
 import re
@@ -380,5 +381,21 @@ class CareMateKBStore:
         hits.sort(key=lambda item: item.get("score", 0.0), reverse=True)
         return hits[:top_k]
 
+    def close(self) -> None:
+        """Close local Qdrant client cleanly before Python interpreter teardown."""
+        client = getattr(self, "_client", None)
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+            client.close = lambda *a, **kw: None  # type: ignore[method-assign]
+            self._client = None  # type: ignore[assignment]
+        try:
+            self._executor.shutdown(wait=False)
+        except Exception:
+            pass
+
 
 kb_store = CareMateKBStore()
+atexit.register(kb_store.close)

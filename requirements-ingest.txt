@@ -17,3 +17,6 @@ opencv-python-headless==5.1.0.95
 
 # 离线爬虫框架（用于运行 crawler/ 下的 care_spider）
 Scrapy==2.20.0
+
+# 静态 ffmpeg 包装（用于 yt-dlp 音频提取与 FunASR 音频解码）
+imageio-ffmpeg==0.8.2

@@ -23,6 +23,7 @@ __pycache__/
 .env
 .env.*
 runtime_settings.json
+domain_keywords.json
 
 # OS / editor junk
 .DS_Store

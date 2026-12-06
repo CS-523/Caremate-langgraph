@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
-from typing import Annotated, Any, Callable, Dict, List, Optional, TypedDict
+from typing import Annotated, Any, Callable, Dict, List, Optional, Set, Tuple, TypedDict
 
 import httpx
 from langchain_core.messages import (
@@ -20,7 +21,13 @@ from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 
-from app.config import is_local_endpoint, runtime_config
+from app.baidu_vision import identify_species_baidu_b64
+from app.config import (
+    PROJECT_ROOT,
+    is_baidu_vision_configured,
+    is_local_endpoint,
+    runtime_config,
+)
 from app.kb_store import kb_store
 from app.web_search import fetch_clean_markdown, search_web_with_extract
 
@@ -70,16 +77,91 @@ _SAFETY_RULES = [
 ]
 
 
-def _detect_domain(query: str, requested: str) -> str:
+_DOMAIN_KEYWORDS_FILE = PROJECT_ROOT / "domain_keywords.json"
+_KW_LOCK = threading.Lock()
+_STOPWORDS = {"怎么办", "怎么", "为什么", "如何", "什么", "可以", "请问", "养护", "问题", "原因"}
+
+
+def _load_domain_keywords() -> Tuple[Set[str], Set[str]]:
+    fish = set(_FISH_HINTS)
+    flower = set(_FLOWER_HINTS)
+    if _DOMAIN_KEYWORDS_FILE.is_file():
+        try:
+            data = json.loads(_DOMAIN_KEYWORDS_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                fish.update(str(w).strip() for w in data.get("fish", []) if w)
+                flower.update(str(w).strip() for w in data.get("flower", []) if w)
+        except Exception:
+            pass
+    return fish, flower
+
+
+def _save_learned_keywords(domain: str, candidates: List[str]) -> List[str]:
+    if domain not in ("fish", "flower") or not candidates:
+        return []
+    with _KW_LOCK:
+        saved: Dict[str, List[str]] = {"fish": [], "flower": []}
+        if _DOMAIN_KEYWORDS_FILE.is_file():
+            try:
+                loaded = json.loads(_DOMAIN_KEYWORDS_FILE.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    saved["fish"] = list(loaded.get("fish") or [])
+                    saved["flower"] = list(loaded.get("flower") or [])
+            except Exception:
+                pass
+        existing = set(_FISH_HINTS if domain == "fish" else _FLOWER_HINTS) | set(saved[domain])
+        added: List[str] = []
+        for raw in candidates:
+            w = str(raw or "").strip()
+            if 2 <= len(w) <= 8 and w not in existing and w not in _STOPWORDS:
+                saved[domain].append(w)
+                existing.add(w)
+                added.append(w)
+        if added:
+            _DOMAIN_KEYWORDS_FILE.write_text(
+                json.dumps(saved, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        return added
+
+
+def _detect_domain(
+    query: str, requested: str, image_analysis: str = ""
+) -> Tuple[str, str, List[str]]:
+    """Classify domain via fast rule table, falling back to LLM + rule learning when ambiguous."""
     if requested in ("fish", "flower"):
-        return requested
-    fish_score = sum(1 for k in _FISH_HINTS if k in query)
-    flower_score = sum(1 for k in _FLOWER_HINTS if k in query)
+        return requested, "前端指定", []
+
+    text = f"{query} {image_analysis}".strip()
+    fish_kws, flower_kws = _load_domain_keywords()
+    fish_score = sum(1 for k in fish_kws if k in text)
+    flower_score = sum(1 for k in flower_kws if k in text)
     if fish_score > flower_score:
-        return "fish"
+        return "fish", "规则匹配", []
     if flower_score > fish_score:
-        return "flower"
-    return "auto"
+        return "flower", "规则匹配", []
+
+    # Ambiguous case: ask LLM to classify and extract reusable domain keywords
+    cfg = runtime_config.snapshot()
+    try:
+        llm = _build_llm(cfg["llm_model"], temperature=0.0)
+        prompt = (
+            "请判断以下养护问题属于观赏鱼(`fish`)、养花护植(`flower`)还是通用(`auto`)，"
+            "并提取1~3个可用于后续快速识别该领域的核心中文名词关键词（如具体鱼种、花名、特有病症）。\n"
+            "严格返回JSON，不要其他文字：{\"domain\": \"fish|flower|auto\", \"keywords\": [\"词1\"]}\n"
+            f"问题：{text[:300]}"
+        )
+        raw = str(llm.invoke(prompt).content or "").strip()
+        m = re.search(r"\{[\s\S]*\}", raw)
+        if m:
+            parsed = json.loads(m.group())
+            dom = str(parsed.get("domain") or "auto").strip().lower()
+            kws = parsed.get("keywords") or []
+            if dom in ("fish", "flower"):
+                added = _save_learned_keywords(dom, list(kws) if isinstance(kws, list) else [])
+                return dom, "大模型分类并更新规则", added
+    except Exception:
+        pass
+    return "auto", "通用兜底", []
 
 
 def _clean_answer(text: str) -> str:
@@ -180,14 +262,33 @@ _DOMAIN_LABELS = {"fish": "观赏鱼", "flower": "养花护植", "auto": "通用
 
 def _node_analyze_input(state: AgentState) -> Dict[str, Any]:
     query = state["query"]
-    effective_domain = _detect_domain(query, state.get("domain", "auto"))
     image_b64 = state.get("image_base64")
     image_analysis = ""
+    baidu_citations: List[str] = []
     steps = list(state.get("status_log") or [])
-    dom_label = _DOMAIN_LABELS.get(effective_domain, effective_domain)
 
     if image_b64:
         cfg = runtime_config.snapshot()
+        analysis_parts: List[str] = []
+
+        if is_baidu_vision_configured():
+            try:
+                b_res = identify_species_baidu_b64(
+                    image_b64, domain=state.get("domain", "auto")
+                )
+                if b_res.get("ok") and b_res.get("summary"):
+                    analysis_parts.append(f"【百度以图定种】{b_res['summary']}")
+                    baidu_citations.extend(b_res.get("citations") or [])
+                    top_names = "、".join(
+                        f"{it['name']}({it['score']:.2f})"
+                        for it in (b_res.get("items") or [])[:2]
+                    )
+                    steps.append(f"百度以图定种命中：{top_names}")
+                else:
+                    steps.append(f"百度以图定种：{b_res.get('summary', '未命中')}")
+            except Exception as exc:
+                steps.append(f"百度以图定种异常跳过：{exc}")
+
         data_url = (
             image_b64
             if image_b64.startswith("data:")
@@ -208,18 +309,35 @@ def _node_analyze_input(state: AgentState) -> Dict[str, Any]:
                 ]
             )
             resp = vlm.invoke([msg])
-            image_analysis = str(resp.content or "").strip()
-            preview = image_analysis.replace("\n", " ")[:60]
-            steps.append(f"领域：{dom_label} · 图像识别完成：{preview}...")
+            vlm_text = str(resp.content or "").strip()
+            if vlm_text:
+                analysis_parts.append(f"【VLM 视觉特征】{vlm_text}")
         except Exception as exc:
-            image_analysis = f"（图像识别跳过: {exc}）"
-            steps.append(f"领域：{dom_label} · 图像识别跳过，转入文本检索")
+            if not analysis_parts:
+                analysis_parts.append(f"（图像识别跳过: {exc}）")
+
+        image_analysis = "\n".join(analysis_parts)
+
+    effective_domain, method, learned = _detect_domain(
+        query,
+        state.get("domain", "auto"),
+        "" if image_analysis.startswith("（") else image_analysis,
+    )
+    dom_label = _DOMAIN_LABELS.get(effective_domain, effective_domain)
+    method_desc = f"{method}，新增规则词：{'、'.join(learned)}" if learned else method
+
+    if image_b64 and image_analysis and not image_analysis.startswith("（"):
+        preview = image_analysis.replace("\n", " ")[:70]
+        steps.append(f"领域：{dom_label}（{method_desc}）· 图像识别完成：{preview}...")
+    elif image_b64:
+        steps.append(f"领域：{dom_label}（{method_desc}）· 图像识别跳过，转入文本检索")
     else:
-        steps.append(f"领域识别：{dom_label} · 准备检索本地 Qdrant 知识库")
+        steps.append(f"领域识别：{dom_label}（{method_desc}）· 准备检索本地 Qdrant 知识库")
 
     return {
         "effective_domain": effective_domain,
         "image_analysis": image_analysis,
+        "citations": baidu_citations,
         "status_log": steps,
     }
 
@@ -237,11 +355,11 @@ def _node_retrieve_kb(state: AgentState) -> Dict[str, Any]:
     )
     top_score = float(hits[0]["score"]) if hits else 0.0
     embed_mode = hits[0].get("embedMode", "dense") if hits else "none"
-    citations = [
+    citations = list(dict.fromkeys(list(state.get("citations") or []) + [
         h["citation"] or h["title"]
         for h in hits
         if h.get("citation") or h.get("title")
-    ]
+    ]))
     display_images = _extract_display_images(hits)
     steps = list(state.get("status_log") or [])
     if hits:

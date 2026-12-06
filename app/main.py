@@ -25,7 +25,13 @@ from app.bilibili import (
     search_bilibili_videos,
     verify_bilibili_cookie,
 )
-from app.config import PROJECT_ROOT, is_local_endpoint, runtime_config
+from app.config import (
+    PROJECT_ROOT,
+    get_asr_pipeline_status,
+    is_baidu_vision_configured,
+    is_local_endpoint,
+    runtime_config,
+)
 from app.kb_store import kb_store
 from app.schemas import (
     BilibiliIngestRequest,
@@ -110,12 +116,8 @@ async def health() -> Dict[str, Any]:
         "connected": True,
         "stats": stats,
         "gradioMounted": False,
-        "baiduVisionConfigured": False,
-        "asrPipeline": {
-            "ready": False,
-            "modelsRoot": runtime_config.asr_models_root,
-            "components": [],
-        },
+        "baiduVisionConfigured": is_baidu_vision_configured(),
+        "asrPipeline": get_asr_pipeline_status(),
     }
 
 
@@ -333,7 +335,7 @@ async def bili_video_detail(
         return await asyncio.to_thread(
             get_bilibili_video_details, bvid, windowSec, x_bili_cookie
         )
-    except ValueError as exc:
+    except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 

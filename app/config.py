@@ -31,6 +31,9 @@ _PERSISTED_FIELDS = (
     "max_iterations",
     "default_chunk_tokens",
     "enable_mineru_ocr",
+    "baidu_api_key",
+    "baidu_secret_key",
+    "baidu_bearer_token",
 )
 
 
@@ -80,16 +83,45 @@ class RuntimeConfig:
         )
     )
     clip_model: str = ""
-    asr_models_root: str = ""
-    asr_model: str = ""
-    vad_model: str = ""
-    punc_model: str = ""
+    asr_models_root: str = field(
+        default_factory=lambda: os.getenv(
+            "CAREMATE_ASR_MODELS_ROOT",
+            "/remote-home/sunxiaoting/ybkong/cache/modelscope/models",
+        )
+    )
+    asr_model: str = field(
+        default_factory=lambda: os.getenv(
+            "CAREMATE_ASR_MODEL",
+            "iic/speech_seaco_paraformer_large_asr_nat-zh-cn-16k-common-vocab8404-pytorch",
+        )
+    )
+    vad_model: str = field(
+        default_factory=lambda: os.getenv(
+            "CAREMATE_VAD_MODEL",
+            "iic/speech_fsmn_vad_zh-cn-16k-common-pytorch",
+        )
+    )
+    punc_model: str = field(
+        default_factory=lambda: os.getenv(
+            "CAREMATE_PUNC_MODEL",
+            "iic/punc_ct-transformer_cn-en-common-vocab471067-large",
+        )
+    )
     text_strong_score: float = 0.65
     text_weak_score: float = 0.35
     top_k: int = 5
     max_iterations: int = 3
     default_chunk_tokens: int = 400
     enable_mineru_ocr: bool = False
+    baidu_api_key: str = field(
+        default_factory=lambda: os.getenv("BAIDU_API_KEY", "")
+    )
+    baidu_secret_key: str = field(
+        default_factory=lambda: os.getenv("BAIDU_SECRET_KEY", "")
+    )
+    baidu_bearer_token: str = field(
+        default_factory=lambda: os.getenv("BAIDU_IMAGE_BEARER_TOKEN", "")
+    )
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def __post_init__(self) -> None:
@@ -134,6 +166,9 @@ class RuntimeConfig:
             "maxIterations": "max_iterations",
             "defaultChunkTokens": "default_chunk_tokens",
             "enableMineruOcr": "enable_mineru_ocr",
+            "baiduApiKey": "baidu_api_key",
+            "baiduSecretKey": "baidu_secret_key",
+            "baiduBearerToken": "baidu_bearer_token",
         }
         with self._lock:
             for src_key, attr in mapping.items():
@@ -152,13 +187,76 @@ class RuntimeConfig:
                 "llm_api_key": self.llm_api_key,
                 "embedding_endpoint": self.embedding_endpoint,
                 "embedding_model": self.embedding_model,
+                "asr_models_root": self.asr_models_root,
+                "asr_model": self.asr_model,
+                "vad_model": self.vad_model,
+                "punc_model": self.punc_model,
                 "text_strong_score": self.text_strong_score,
                 "text_weak_score": self.text_weak_score,
                 "top_k": self.top_k,
                 "max_iterations": self.max_iterations,
                 "default_chunk_tokens": self.default_chunk_tokens,
                 "enable_mineru_ocr": self.enable_mineru_ocr,
+                "baidu_api_key": self.baidu_api_key,
+                "baidu_secret_key": self.baidu_secret_key,
+                "baidu_bearer_token": self.baidu_bearer_token,
             }
 
 
 runtime_config = RuntimeConfig()
+
+
+def is_baidu_vision_configured() -> bool:
+    """Return True when either Baidu AK/SK or Bearer Token is configured."""
+    cfg = runtime_config.snapshot()
+    ak = str(cfg.get("baidu_api_key") or "").strip()
+    sk = str(cfg.get("baidu_secret_key") or "").strip()
+    bearer = str(cfg.get("baidu_bearer_token") or "").strip()
+    return bool((ak and sk) or bearer)
+
+
+def resolve_local_model_dir(models_root: str, model_id: str) -> Optional[Path]:
+    """Resolve ModelScope local cache folder supporting both '/' and '--' naming."""
+    root = Path(models_root)
+    if not models_root or not model_id or not root.is_dir():
+        return None
+    candidates = [
+        root / model_id,
+        root / model_id.replace("/", "--"),
+        root / "iic" / model_id.replace("/", "--"),
+        root / "iic" / model_id.split("/")[-1],
+    ]
+    for p in candidates:
+        if p.is_dir():
+            return p
+    return None
+
+
+def get_asr_pipeline_status() -> Dict[str, Any]:
+    """Check readiness of FunASR 3-piece local models."""
+    cfg = runtime_config.snapshot()
+    root = str(cfg.get("asr_models_root") or "").strip()
+    specs = [
+        ("asr", "主 ASR 模型 (Paraformer-large)", str(cfg.get("asr_model") or "")),
+        ("vad", "语音切分 (FSMN-VAD)", str(cfg.get("vad_model") or "")),
+        ("punc", "标点与时间戳恢复 (CT-Punc)", str(cfg.get("punc_model") or "")),
+    ]
+    components = []
+    all_ready = bool(root)
+    for key, label, model_id in specs:
+        ready = resolve_local_model_dir(root, model_id) is not None
+        if not ready:
+            all_ready = False
+        components.append(
+            {
+                "key": key,
+                "label": label,
+                "modelId": model_id,
+                "ready": ready,
+            }
+        )
+    return {
+        "ready": all_ready,
+        "modelsRoot": root,
+        "components": components,
+    }

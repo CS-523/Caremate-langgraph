@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import base64
 import io
+import json
+import os
 import re
+import subprocess
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import requests
 
+from app.config import PROJECT_ROOT, get_asr_pipeline_status, runtime_config
 from app.kb_store import kb_store
 
 
@@ -113,51 +118,142 @@ def search_bilibili_videos(
         }
 
 
+def _safe_json(resp: requests.Response) -> Dict[str, Any]:
+    if not resp.text or not resp.text.strip():
+        return {}
+    try:
+        data = resp.json()
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _run_local_asr_fallback(
+    bvid: str, window_sec: int, cookie: str = ""
+) -> tuple[List[Dict[str, Any]], Dict[str, Any], str]:
+    ingest_py = os.getenv(
+        "CAREMATE_INGEST_PYTHON",
+        "/remote-home/LLM/miniconda3/envs/caremate_ingest/bin/python",
+    )
+    worker = PROJECT_ROOT / "ingest" / "asr_worker.py"
+    if not Path(ingest_py).is_file() or not worker.is_file():
+        return [], {}, "未找到 caremate_ingest 环境或 ingest/asr_worker.py"
+
+    cfg = runtime_config.snapshot()
+    cmd = [
+        ingest_py,
+        str(worker),
+        "--bvid",
+        bvid,
+        "--window-sec",
+        str(window_sec),
+        "--models-root",
+        str(cfg["asr_models_root"]),
+        "--asr-model",
+        str(cfg["asr_model"]),
+        "--vad-model",
+        str(cfg["vad_model"]),
+        "--punc-model",
+        str(cfg["punc_model"]),
+    ]
+    if cookie.strip():
+        cmd.extend(["--cookie", cookie.strip()])
+
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+    lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+    for ln in reversed(lines):
+        if ln.startswith("{"):
+            try:
+                parsed = json.loads(ln)
+                if parsed.get("ok"):
+                    return parsed.get("segments") or [], parsed.get("meta") or {}, ""
+                return [], {}, str(parsed.get("error") or "FunASR 转写失败")
+            except Exception:
+                pass
+    return [], {}, (proc.stderr or "FunASR 子进程未返回有效结果")[-200:]
+
+
 def get_bilibili_video_details(
-    bvid: str, window_sec: int = 45, cookie: str = ""
+    bvid: str, window_sec: int = 45, cookie: str = "", allow_asr: bool = True
 ) -> Dict[str, Any]:
     view_url = "https://api.bilibili.com/x/web-interface/view"
     resp = requests.get(
         view_url, params={"bvid": bvid}, headers=_headers(cookie), timeout=10
     )
-    data = resp.json()
-    if data.get("code") != 0:
+    data = _safe_json(resp)
+    cid = None
+    title = bvid
+    uploader = "UP主"
+    desc = ""
+    duration_sec = 0
+    play_count = "0"
+
+    if data and data.get("code") == 0:
+        info = data.get("data", {})
+        cid = info.get("cid")
+        title = str(info.get("title") or bvid)
+        uploader = str((info.get("owner") or {}).get("name") or "UP主")
+        desc = str(info.get("desc") or "")
+        duration_sec = int(info.get("duration") or 0)
+        play_count = _format_count((info.get("stat") or {}).get("view"))
+    elif not (allow_asr and get_asr_pipeline_status().get("ready")):
+        if not data:
+            raise ValueError(f"B站视频接口返回空响应 (HTTP {resp.status_code})")
         raise ValueError(data.get("message") or f"B站视频查询失败 (code={data.get('code')})")
 
-    info = data.get("data", {})
-    cid = info.get("cid")
-    title = str(info.get("title") or bvid)
-    uploader = str((info.get("owner") or {}).get("name") or "UP主")
-    desc = str(info.get("desc") or "")
-    duration_sec = int(info.get("duration") or 0)
-    play_count = _format_count((info.get("stat") or {}).get("view"))
-
     segments: List[Dict[str, Any]] = []
-    subtitle_status = "未获取到官方 CC 字幕（可登录后重试或通过离线 FunASR 转写）"
+    subtitle_status = "未获取到官方 CC 字幕"
 
     if cid:
-        try:
-            player_resp = requests.get(
-                "https://api.bilibili.com/x/player/wbi/v2",
-                params={"bvid": bvid, "cid": cid},
-                headers=_headers(cookie),
-                timeout=10,
-            )
-            pdata = player_resp.json()
-            sub_list = (
-                ((pdata.get("data") or {}).get("subtitle") or {}).get("subtitles") or []
-            )
-            if sub_list:
-                sub_url = str(sub_list[0].get("subtitle_url") or "")
-                if sub_url.startswith("//"):
-                    sub_url = f"https:{sub_url}"
-                if sub_url:
-                    sub_json = requests.get(sub_url, headers=_headers(cookie), timeout=10).json()
-                    body = sub_json.get("body") or []
-                    segments = _group_subtitles(bvid, body, window_sec=max(10, window_sec))
-                    subtitle_status = f"已获取 CC 字幕，按 {window_sec}s 聚合为 {len(segments)} 个片段"
-        except Exception:
-            pass
+        for player_ep in (
+            "https://api.bilibili.com/x/player/wbi/v2",
+            "https://api.bilibili.com/x/player/v2",
+        ):
+            try:
+                player_resp = requests.get(
+                    player_ep,
+                    params={"bvid": bvid, "cid": cid},
+                    headers=_headers(cookie),
+                    timeout=10,
+                )
+                pdata = _safe_json(player_resp)
+                sub_list = (
+                    ((pdata.get("data") or {}).get("subtitle") or {}).get("subtitles") or []
+                )
+                if sub_list:
+                    sub_url = str(sub_list[0].get("subtitle_url") or "")
+                    if sub_url.startswith("//"):
+                        sub_url = f"https:{sub_url}"
+                    if sub_url:
+                        sub_json = _safe_json(
+                            requests.get(sub_url, headers=_headers(cookie), timeout=10)
+                        )
+                        body = sub_json.get("body") or []
+                        segments = _group_subtitles(bvid, body, window_sec=max(10, window_sec))
+                        if segments:
+                            subtitle_status = f"已获取 CC 字幕，按 {window_sec}s 聚合为 {len(segments)} 个片段"
+                            break
+            except Exception:
+                continue
+
+    if not segments and allow_asr and get_asr_pipeline_status().get("ready"):
+        asr_segs, asr_meta, asr_err = _run_local_asr_fallback(bvid, window_sec, cookie)
+        if asr_meta:
+            if title == bvid and asr_meta.get("title"):
+                title = str(asr_meta["title"])
+            if uploader == "UP主" and asr_meta.get("uploader"):
+                uploader = str(asr_meta["uploader"])
+            if not desc and asr_meta.get("desc"):
+                desc = str(asr_meta["desc"])
+            if not duration_sec and asr_meta.get("duration"):
+                duration_sec = int(asr_meta["duration"])
+            if play_count == "0" and asr_meta.get("view_count"):
+                play_count = _format_count(asr_meta["view_count"])
+        if asr_segs:
+            segments = asr_segs
+            subtitle_status = f"无 CC 字幕，已通过本地 FunASR 语音转写生成 {len(segments)} 个片段"
+        elif asr_err:
+            subtitle_status = f"未获取到 CC 字幕；FunASR 转写跳过（{asr_err}）"
 
     return {
         "bvid": bvid,

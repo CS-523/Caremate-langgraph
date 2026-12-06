@@ -11,16 +11,28 @@ Usage (run inside caremate_app env):
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import time
-from typing import Any, Dict
-
-from app.agent_graph import AgentState, caremate_graph
+from pathlib import Path
+from typing import Any, Dict, Optional
 
 
 def _clip(text: Any, limit: int = 260) -> str:
     s = str(text or "").strip()
     return s if len(s) <= limit else f"{s[:limit]}... (共 {len(s)} 字)"
+
+
+def _load_image_data_url(image_path: Optional[str]) -> Optional[str]:
+    if not image_path:
+        return None
+    p = Path(image_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"图片文件不存在: {image_path}")
+    ext = p.suffix.lower().lstrip(".")
+    mime = "image/png" if ext == "png" else "image/webp" if ext == "webp" else "image/jpeg"
+    b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{b64}"
 
 
 def _print_message(msg: Any) -> None:
@@ -40,20 +52,24 @@ def _print_message(msg: Any) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="CareMate LangGraph 单步调试脚本")
     parser.add_argument("-q", "--query", default="七彩神仙鱼白点病怎么处理？", help="测试问题")
+    parser.add_argument("-i", "--image", default=None, help="可选图片路径（启用多模态识图单步调试）")
     parser.add_argument("-d", "--domain", default="auto", choices=["auto", "fish", "flower"])
     parser.add_argument("--no-web", action="store_true", help="禁用联网搜索")
     parser.add_argument("--auto", action="store_true", help="自动连续执行，不等待回车")
     args = parser.parse_args()
 
+    from app.agent_graph import AgentState, caremate_graph
+
     print("=== 1. LangGraph 流程图结构 (Mermaid) ===")
     print(caremate_graph.get_graph().draw_mermaid())
 
+    image_b64 = _load_image_data_url(args.image)
     initial_state: AgentState = {
         "query": args.query,
         "domain": args.domain,
         "allow_web": not args.no_web,
         "history_text": "",
-        "image_base64": None,
+        "image_base64": image_b64,
         "status_log": [],
         "messages": [],
     }
