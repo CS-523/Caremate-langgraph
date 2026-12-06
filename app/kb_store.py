@@ -5,12 +5,12 @@ from __future__ import annotations
 import hashlib
 import math
 import re
-import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
+import requests
 from qdrant_client import QdrantClient
 from qdrant_client.models import (
     Distance,
@@ -21,7 +21,7 @@ from qdrant_client.models import (
     VectorParams,
 )
 
-from app.config import runtime_config
+from app.config import is_local_endpoint, runtime_config
 
 
 COLLECTIONS: Tuple[str, ...] = (
@@ -30,7 +30,7 @@ COLLECTIONS: Tuple[str, ...] = (
     "images",
     "crawled_notes",
 )
-VECTOR_DIM = 384
+VECTOR_DIM = 1024
 
 
 def _now_iso() -> str:
@@ -65,6 +65,30 @@ def _hash_embed(text: str, dim: int = VECTOR_DIM) -> List[float]:
         vec[idx] += sign * weight
     norm = math.sqrt(sum(v * v for v in vec)) or 1.0
     return [v / norm for v in vec]
+
+
+def _embed_text(text: str) -> Tuple[List[float], str]:
+    """Compute dense embedding via configured endpoint, falling back to hash vector."""
+    cfg = runtime_config.snapshot()
+    endpoint = (cfg.get("embedding_endpoint") or "").strip().rstrip("/")
+    model = (cfg.get("embedding_model") or "").strip()
+    if endpoint and model:
+        try:
+            req_kwargs: Dict[str, Any] = {
+                "json": {"model": model, "input": text[:2000]},
+                "timeout": 8,
+            }
+            if is_local_endpoint(endpoint):
+                req_kwargs["proxies"] = {"http": None, "https": None}
+            resp = requests.post(f"{endpoint}/embeddings", **req_kwargs)
+            if resp.status_code == 200:
+                vec = resp.json()["data"][0]["embedding"]
+                if isinstance(vec, list) and len(vec) == VECTOR_DIM:
+                    norm = math.sqrt(sum(float(v) * float(v) for v in vec)) or 1.0
+                    return [float(v) / norm for v in vec], "dense"
+        except Exception:
+            pass
+    return _hash_embed(text, dim=VECTOR_DIM), "hash_fallback"
 
 
 def _lexical_overlap(query: str, doc_text: str) -> float:
@@ -133,6 +157,18 @@ class CareMateKBStore:
                         size=VECTOR_DIM, distance=Distance.COSINE
                     ),
                 )
+            else:
+                info = client.get_collection(name)
+                vec_cfg = getattr(info.config.params, "vectors", None)
+                cur_size = getattr(vec_cfg, "size", VECTOR_DIM)
+                if cur_size != VECTOR_DIM and (info.points_count or 0) == 0:
+                    client.delete_collection(name)
+                    client.create_collection(
+                        collection_name=name,
+                        vectors_config=VectorParams(
+                            size=VECTOR_DIM, distance=Distance.COSINE
+                        ),
+                    )
         return client
 
     def get_stats(self) -> Dict[str, int]:
@@ -273,7 +309,7 @@ class CareMateKBStore:
             if extra_metadata:
                 payload.update(extra_metadata)
 
-            vector = _hash_embed(f"{chunk_title}\n{chunk_text}")
+            vector, _ = _embed_text(f"{chunk_title}\n{chunk_text}")
             points.append(PointStruct(id=point_id, vector=vector, payload=payload))
             records.append(self._payload_to_record(point_id, collection, payload))
 
@@ -307,7 +343,7 @@ class CareMateKBStore:
         self, query: str, domain: str = "auto", top_k: int = 5
     ) -> List[Dict[str, Any]]:
         """Hybrid vector + lexical search across enabled Qdrant collections."""
-        query_vec = _hash_embed(query)
+        query_vec, embed_mode = _embed_text(query)
         must_conds = [FieldCondition(key="enabled", match=MatchValue(value=True))]
         if domain in ("fish", "flower"):
             must_conds.append(
@@ -317,6 +353,8 @@ class CareMateKBStore:
 
         def _query_all() -> List[Dict[str, Any]]:
             found: List[Dict[str, Any]] = []
+            w_vec = 0.72 if embed_mode == "dense" else 0.45
+            w_lex = 1.0 - w_vec
             for col in COLLECTIONS:
                 res = self._client.query_points(
                     collection_name=col,
@@ -331,8 +369,9 @@ class CareMateKBStore:
                     lex_score = _lexical_overlap(
                         query, f"{rec['title']} {rec['content']}"
                     )
-                    combined = round(0.45 * vec_score + 0.55 * lex_score, 4)
+                    combined = round(w_vec * vec_score + w_lex * lex_score, 4)
                     rec["score"] = combined
+                    rec["embedMode"] = embed_mode
                     found.append(rec)
             return found
 

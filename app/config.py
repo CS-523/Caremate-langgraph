@@ -70,10 +70,14 @@ class RuntimeConfig:
         default_factory=lambda: os.getenv("CAREMATE_LLM_API_KEY", "ollama")
     )
     embedding_endpoint: str = field(
-        default_factory=lambda: os.getenv("CAREMATE_EMBEDDING_ENDPOINT", "")
+        default_factory=lambda: os.getenv(
+            "CAREMATE_EMBEDDING_ENDPOINT", "http://localhost:8002/v1"
+        )
     )
     embedding_model: str = field(
-        default_factory=lambda: os.getenv("CAREMATE_EMBEDDING_MODEL", "")
+        default_factory=lambda: os.getenv(
+            "CAREMATE_EMBEDDING_MODEL", "Qwen3-Embedding-0.6B"
+        )
     )
     clip_model: str = ""
     asr_models_root: str = ""

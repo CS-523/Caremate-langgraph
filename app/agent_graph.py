@@ -1,18 +1,28 @@
-"""LangGraph multi-modal RAG-Agent workflow powered by Ollama and Qdrant."""
+"""LangGraph multi-modal ReAct RAG-Agent workflow powered by Ollama and Qdrant."""
 
 from __future__ import annotations
 
+import json
+import re
 import time
-from typing import Any, Callable, Dict, List, Optional, TypedDict
+from typing import Annotated, Any, Callable, Dict, List, Optional, TypedDict
 
 import httpx
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
+from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
 
 from app.config import is_local_endpoint, runtime_config
 from app.kb_store import kb_store
-from app.web_search import search_web_with_extract
+from app.web_search import fetch_clean_markdown, search_web_with_extract
 
 
 class AgentState(TypedDict, total=False):
@@ -25,20 +35,38 @@ class AgentState(TypedDict, total=False):
     image_analysis: str
     kb_hits: List[Dict[str, Any]]
     top_score: float
-    web_hits: List[Dict[str, str]]
+    web_used: bool
     citations: List[str]
+    display_images: List[Dict[str, Any]]
     safety_warnings: List[str]
     route_mode: str
     answer: str
+    iteration: int
     status_log: List[str]
+    messages: Annotated[List[BaseMessage], add_messages]
 
 
-_FISH_HINTS = ("鱼", "缸", "水质", "过滤", "硝化", "白点", "蒙眼", "水草", "七彩", "金鱼", "孔雀", "爆藻", "换水")
-_FLOWER_HINTS = ("花", "叶", "土", "浇水", "施肥", "兰花", "绿萝", "多肉", "月季", "黄叶", "烂根", "红蜘蛛", "盆栽")
+_FISH_HINTS = (
+    "鱼", "缸", "水质", "过滤", "硝化", "白点", "蒙眼",
+    "水草", "七彩", "金鱼", "孔雀", "爆藻", "换水",
+)
+_FLOWER_HINTS = (
+    "花", "叶", "土", "浇水", "施肥", "兰花", "绿萝",
+    "多肉", "月季", "黄叶", "烂根", "红蜘蛛", "盆栽",
+)
 _SAFETY_RULES = [
-    (("硫酸铜", "孔雀石绿", "福尔马林", "高锰酸钾", "敌百虫", "土霉素"), "涉及观赏鱼用药/化学药剂，请严格按水体公升数核对剂量，勿在主缸草缸直接过量下药。"),
-    (("百草枯", "吡虫啉", "多菌灵", "氧化乐果", "呋喃丹"), "涉及园艺杀虫/杀菌剂，请在通风处配比使用，注意远离宠物与儿童。"),
-    (("水仙", "滴水观音", "夹竹桃", "曼陀罗", "虎刺梅"), "部分观赏植物汁液或鳞茎具有毒性，修剪时建议佩戴手套并避免宠物误食。"),
+    (
+        ("硫酸铜", "孔雀石绿", "福尔马林", "高锰酸钾", "敌百虫", "土霉素"),
+        "涉及观赏鱼用药/化学药剂，请严格按水体公升数核对剂量，勿在主缸草缸直接过量下药。",
+    ),
+    (
+        ("百草枯", "吡虫啉", "多菌灵", "氧化乐果", "呋喃丹"),
+        "涉及园艺杀虫/杀菌剂，请在通风处配比使用，注意远离宠物与儿童。",
+    ),
+    (
+        ("水仙", "滴水观音", "夹竹桃", "曼陀罗", "虎刺梅"),
+        "部分观赏植物汁液或鳞茎具有毒性，修剪时建议佩戴手套并避免宠物误食。",
+    ),
 ]
 
 
@@ -54,12 +82,38 @@ def _detect_domain(query: str, requested: str) -> str:
     return "auto"
 
 
+def _clean_answer(text: str) -> str:
+    """Strip any leaked <tool_call>...</tool_call> blocks from final model text."""
+    cleaned = re.sub(r"<tool_call>[\s\S]*?</tool_call>", "", text or "").strip()
+    return cleaned or "抱歉，当前检索未获取足够外部资料，请补充鱼体/水体症状细节后再试。"
+
+
 def _collect_safety_warnings(text: str) -> List[str]:
-    warnings: List[str] = []
-    for keywords, msg in _SAFETY_RULES:
-        if any(k in text for k in keywords):
-            warnings.append(msg)
-    return warnings
+    return [msg for kws, msg in _SAFETY_RULES if any(k in text for k in kws)]
+
+
+def _extract_display_images(
+    hits: List[Dict[str, Any]], existing: Optional[List[Dict[str, Any]]] = None
+) -> List[Dict[str, Any]]:
+    images: List[Dict[str, Any]] = list(existing or [])
+    seen = {im.get("url") for im in images if im.get("url")}
+    for h in hits:
+        url = h.get("imageUrl")
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        dom = h.get("domain")
+        images.append(
+            {
+                "id": str(h.get("id") or len(images) + 1),
+                "url": str(url),
+                "caption": str(h.get("title") or "知识库参考图鉴"),
+                "source": str(h.get("citation") or h.get("sourceLabel") or "本地知识库"),
+                "domain": dom if dom in ("fish", "flower") else "fish",
+                "score": h.get("score"),
+            }
+        )
+    return images[:6]
 
 
 def _build_llm(model_name: str, temperature: float = 0.3) -> ChatOpenAI:
@@ -78,12 +132,59 @@ def _build_llm(model_name: str, temperature: float = 0.3) -> ChatOpenAI:
     return ChatOpenAI(**kwargs)
 
 
+# ---- ReAct Tools ----
+
+
+@tool
+def search_knowledge_base(query: str) -> str:
+    """检索本地 Qdrant 养护知识库（适用于换关键词二次检索观赏鱼/养花知识）。"""
+    cfg = runtime_config.snapshot()
+    hits = kb_store.search(query=query, domain="auto", top_k=cfg["top_k"])
+    payload = [
+        {
+            "id": h.get("id"),
+            "title": h.get("title"),
+            "citation": h.get("citation"),
+            "sourceLabel": h.get("sourceLabel"),
+            "domain": h.get("domain"),
+            "score": h.get("score"),
+            "imageUrl": h.get("imageUrl"),
+            "content": str(h.get("content") or "")[:600],
+        }
+        for h in hits
+    ]
+    return json.dumps({"hits": payload}, ensure_ascii=False)
+
+
+@tool
+def search_web(query: str) -> str:
+    """联网搜索观赏鱼或植物养护最新资料，返回标题、链接与正文摘要。"""
+    results = search_web_with_extract(query=query, max_results=4, fetch_top_n=2)
+    return json.dumps({"results": results}, ensure_ascii=False)
+
+
+@tool
+def read_webpage(url: str) -> str:
+    """抓取指定网页的正文 Markdown 内容，用于精读某篇具体教程或论坛帖。"""
+    body = fetch_clean_markdown(url, max_chars=2000)
+    return json.dumps(
+        {"url": url, "content": body or "（未能提取该网页正文）"}, ensure_ascii=False
+    )
+
+
+_DOMAIN_LABELS = {"fish": "观赏鱼", "flower": "养花护植", "auto": "通用养护"}
+
+
+# ---- Graph Nodes ----
+
+
 def _node_analyze_input(state: AgentState) -> Dict[str, Any]:
     query = state["query"]
     effective_domain = _detect_domain(query, state.get("domain", "auto"))
     image_b64 = state.get("image_base64")
     image_analysis = ""
     steps = list(state.get("status_log") or [])
+    dom_label = _DOMAIN_LABELS.get(effective_domain, effective_domain)
 
     if image_b64:
         cfg = runtime_config.snapshot()
@@ -108,12 +209,13 @@ def _node_analyze_input(state: AgentState) -> Dict[str, Any]:
             )
             resp = vlm.invoke([msg])
             image_analysis = str(resp.content or "").strip()
-            steps.append("已完成多模态图像特征识别")
+            preview = image_analysis.replace("\n", " ")[:60]
+            steps.append(f"领域：{dom_label} · 图像识别完成：{preview}...")
         except Exception as exc:
             image_analysis = f"（图像识别跳过: {exc}）"
-            steps.append("图像识别调用失败，降级为纯文本检索")
+            steps.append(f"领域：{dom_label} · 图像识别跳过，转入文本检索")
     else:
-        steps.append(f"意图与领域识别完成（domain={effective_domain}）")
+        steps.append(f"领域识别：{dom_label} · 准备检索本地 Qdrant 知识库")
 
     return {
         "effective_domain": effective_domain,
@@ -134,119 +236,286 @@ def _node_retrieve_kb(state: AgentState) -> Dict[str, Any]:
         top_k=cfg["top_k"],
     )
     top_score = float(hits[0]["score"]) if hits else 0.0
+    embed_mode = hits[0].get("embedMode", "dense") if hits else "none"
     citations = [
         h["citation"] or h["title"]
         for h in hits
         if h.get("citation") or h.get("title")
     ]
+    display_images = _extract_display_images(hits)
     steps = list(state.get("status_log") or [])
-    steps.append(f"本地 Qdrant 检索完成（命中 {len(hits)} 条，最高相关度 {top_score:.2f}）")
+    if hits:
+        steps.append(
+            f"本地 Qdrant 检索（{embed_mode}）：命中 {len(hits)} 条，最高 {top_score:.2f}"
+        )
+        for idx, h in enumerate(hits[:3], start=1):
+            snippet = str(h.get("content") or "").replace("\n", " ").strip()[:80]
+            steps.append(
+                f"  ↳ 命中 [{idx}] 《{str(h.get('title') or '')[:24]}》({h.get('score', 0):.2f}) · 摘要：{snippet}..."
+            )
+    else:
+        steps.append("本地 Qdrant 检索完成：暂无命中条目")
+
     return {
         "kb_hits": hits,
         "top_score": top_score,
         "citations": citations,
+        "display_images": display_images,
         "status_log": steps,
     }
 
 
 def _route_after_kb(state: AgentState) -> str:
     cfg = runtime_config.snapshot()
-    allow_web = bool(state.get("allow_web", True))
-    top_score = float(state.get("top_score", 0.0))
-    if allow_web and (not state.get("kb_hits") or top_score < cfg["text_strong_score"]):
-        return "web_search"
-    return "generate_answer"
+    if state.get("kb_hits") and float(state.get("top_score", 0.0)) >= cfg["text_strong_score"]:
+        return "direct_answer"
+    return "prepare_react"
 
 
-def _node_web_search(state: AgentState) -> Dict[str, Any]:
-    domain = state.get("effective_domain", "auto")
-    prefix = "观赏鱼 养鱼 " if domain == "fish" else "养花 植物养护 " if domain == "flower" else ""
-    web_hits = search_web_with_extract(
-        f"{prefix}{state['query']}".strip(), max_results=4, fetch_top_n=2
+def _build_system_prompt(allow_web: bool, has_kb: bool) -> str:
+    tools_desc = (
+        "可用工具：\n"
+        "- `search_knowledge_base(query)`：换用不同关键词再次检索本地知识库；\n"
     )
-    citations = list(state.get("citations") or [])
-    for item in web_hits:
-        label = item.get("title") or item.get("url")
-        if label and item.get("url"):
-            citations.append(f"{label} ({item['url']})")
-    steps = list(state.get("status_log") or [])
-    steps.append(f"联网检索与正文清洗完成（获取 {len(web_hits)} 条来源）")
-    return {
-        "web_hits": web_hits,
-        "citations": citations,
-        "status_log": steps,
-    }
+    if allow_web:
+        tools_desc += (
+            "- `search_web(query)`：当本地知识库不足时联网检索（每次请只用 2～3 个核心中文词，切勿堆砌过长句子）；\n"
+            "- `read_webpage(url)`：精读某篇高价值网页的正文。\n"
+        )
+    return (
+        "你是 CareMate 多模态智能养护助手，专注观赏鱼养殖与家庭养花护植。\n"
+        f"{tools_desc}\n"
+        "回答规范：\n"
+        "1. 若已有足够依据（或最多尝试 1～2 次精简关键词联网后仍无新结果），请立即停止调用工具，直接结合图像识别与专业养护知识给出结构化中文解答：原因分析 → 分步实操建议；\n"
+        "2. 涉及用药或植物毒性时必须明确提示剂量核对与安全风险；\n"
+        "3. 信息不足时请诚实说明需补充观察的指标，切勿编造引用。"
+        + ("" if has_kb else "\n（注：当前本地知识库未命中高相关条目，请先用 2～3 个核心词尝试一次检索，无结果则直接专业作答。）")
+    )
 
 
-def _node_generate_answer(state: AgentState) -> Dict[str, Any]:
-    cfg = runtime_config.snapshot()
+def _format_user_context(state: AgentState) -> HumanMessage:
     kb_hits = state.get("kb_hits") or []
-    web_hits = state.get("web_hits") or []
-    top_score = float(state.get("top_score", 0.0))
-
-    if web_hits:
-        route_mode = "web_react"
-    elif top_score >= cfg["text_strong_score"] and kb_hits:
-        route_mode = "direct_rag"
-    elif kb_hits:
-        route_mode = "fastapi_live"
-    else:
-        route_mode = "cautious"
-
     kb_context = "\n\n".join(
         f"[知识库 {idx + 1} | {h.get('citation') or h.get('title')} | 相关度={h.get('score', 0):.2f}]\n{h.get('content', '')}"
         for idx, h in enumerate(kb_hits)
     ) or "（本地知识库暂无高相关条目）"
 
-    web_context = "\n\n".join(
-        f"[联网来源 {idx + 1} | {w.get('title')} | {w.get('url')}]\n{w.get('content') or w.get('snippet', '')}"
-        for idx, w in enumerate(web_hits)
-    ) or "（本次未触发或无联网补充结果）"
-
-    system_prompt = (
-        "你是 CareMate 多模态智能养护助手，专注观赏鱼养殖与家庭养花护植。\n"
-        "请结合【本地知识库】、【联网资料】与【图像分析】给出结构清晰、可实操的中文解答：\n"
-        "1. 先给出直接判断与原因分析；\n"
-        "2. 给出分步骤处理建议（水质/光照/温湿度/换水或修剪频次等）；\n"
-        "3. 涉及用药或毒性时必须明确提示风险与安全剂量核对；\n"
-        "4. 若信息不足以确诊，请诚实说明并列出需要补充观察的指标，切勿编造引用。"
-    )
-
-    user_parts = [f"用户问题：{state['query']}"]
+    parts = [f"用户问题：{state['query']}"]
     if state.get("history_text"):
-        user_parts.append(f"近期对话上下文：\n{state['history_text'][-1200:]}")
+        parts.append(f"近期对话上下文：\n{state['history_text'][-1200:]}")
     if state.get("image_analysis"):
-        user_parts.append(f"图像识别结果：\n{state['image_analysis']}")
-    user_parts.append(f"【本地知识库】\n{kb_context}")
-    user_parts.append(f"【联网资料】\n{web_context}")
-    prompt_text = "\n\n".join(user_parts)
+        parts.append(f"图像识别结果：\n{state['image_analysis']}")
+    parts.append(f"【初始本地知识库检索结果】\n{kb_context}")
+    text_prompt = "\n\n".join(parts)
 
-    llm = _build_llm(cfg["llm_model"], temperature=0.3)
     if state.get("image_base64"):
         data_url = (
             state["image_base64"]
             if state["image_base64"].startswith("data:")
             else f"data:image/jpeg;base64,{state['image_base64']}"
         )
-        human_msg = HumanMessage(
+        return HumanMessage(
             content=[
-                {"type": "text", "text": prompt_text},
+                {"type": "text", "text": text_prompt},
                 {"type": "image_url", "image_url": {"url": data_url}},
             ]
         )
-    else:
-        human_msg = HumanMessage(content=prompt_text)
+    return HumanMessage(content=text_prompt)
 
-    resp = llm.invoke([SystemMessage(content=system_prompt), human_msg])
+
+def _node_direct_answer(state: AgentState) -> Dict[str, Any]:
+    cfg = runtime_config.snapshot()
+    llm = _build_llm(cfg["llm_model"], temperature=0.3)
+    sys_msg = SystemMessage(content=_build_system_prompt(False, True))
+    human_msg = _format_user_context(state)
+    resp = llm.invoke([sys_msg, human_msg])
     answer = str(resp.content or "").strip()
-    warnings = _collect_safety_warnings(f"{state['query']}\n{answer}")
     steps = list(state.get("status_log") or [])
-    steps.append("模型综合推理完成")
-
+    steps.append(f"高相关度直出模式完成（模型：{cfg['llm_model'].split('/')[-1]}）")
     return {
         "answer": answer,
+        "route_mode": "direct_rag",
+        "safety_warnings": _collect_safety_warnings(f"{state['query']}\n{answer}"),
+        "status_log": steps,
+    }
+
+
+def _node_prepare_react(state: AgentState) -> Dict[str, Any]:
+    sys_msg = SystemMessage(
+        content=_build_system_prompt(
+            bool(state.get("allow_web", True)), bool(state.get("kb_hits"))
+        )
+    )
+    human_msg = _format_user_context(state)
+    steps = list(state.get("status_log") or [])
+    steps.append("本地证据未达强命中阈值，进入 ReAct 多轮工具推理")
+    return {
+        "messages": [sys_msg, human_msg],
+        "iteration": 0,
+        "web_used": False,
+        "status_log": steps,
+    }
+
+
+def _node_react_agent(state: AgentState) -> Dict[str, Any]:
+    cfg = runtime_config.snapshot()
+    max_iters = max(1, int(cfg.get("max_iterations", 3)))
+    iteration = int(state.get("iteration", 0))
+    allow_web = bool(state.get("allow_web", True))
+    tools = (
+        [search_knowledge_base, search_web, read_webpage]
+        if allow_web
+        else [search_knowledge_base]
+    )
+    llm = _build_llm(cfg["llm_model"], temperature=0.3)
+    steps = list(state.get("status_log") or [])
+
+    # Force final synthesis if max_iterations reached
+    if iteration >= max_iters:
+        final_prompt = HumanMessage(
+            content=(
+                "已达到最大工具调用次数，请立即停止调用任何工具，切勿输出 <tool_call>。"
+                "请直接基于前面的图像识别结果、已有信息以及你的观赏鱼/植物养护专业知识，"
+                "用清晰的结构化中文给出原因分析与分步处理建议。"
+            )
+        )
+        resp = llm.invoke(list(state.get("messages") or []) + [final_prompt])
+        answer = _clean_answer(str(resp.content or ""))
+        route_mode = "web_react" if state.get("web_used") else (
+            "fastapi_live" if state.get("kb_hits") else "cautious"
+        )
+        steps.append(f"达到最大推理轮次（{max_iters} 轮），完成最终综合回答")
+        return {
+            "messages": [resp],
+            "answer": answer,
+            "route_mode": route_mode,
+            "safety_warnings": _collect_safety_warnings(f"{state['query']}\n{answer}"),
+            "status_log": steps,
+        }
+
+    resp = llm.bind_tools(tools).invoke(list(state.get("messages") or []))
+    tool_calls = getattr(resp, "tool_calls", None) or []
+    if tool_calls:
+        call_desc = "、".join(
+            f"{tc['name']}({tc.get('args', {}).get('query') or tc.get('args', {}).get('url', '')})"
+            for tc in tool_calls
+        )
+        steps.append(f"[第 {iteration + 1}/{max_iters} 轮] 模型请求工具：{call_desc[:90]}")
+        return {"messages": [resp], "status_log": steps}
+
+    answer = str(resp.content or "").strip()
+    route_mode = "web_react" if state.get("web_used") else (
+        "fastapi_live" if state.get("kb_hits") else "cautious"
+    )
+    steps.append(f"ReAct 推理完成（共 {iteration} 轮工具调用，模型：{cfg['llm_model'].split('/')[-1]}）")
+    return {
+        "messages": [resp],
+        "answer": answer,
         "route_mode": route_mode,
-        "safety_warnings": warnings,
+        "safety_warnings": _collect_safety_warnings(f"{state['query']}\n{answer}"),
+        "status_log": steps,
+    }
+
+
+def _route_react(state: AgentState) -> str:
+    messages = state.get("messages") or []
+    if not messages:
+        return END
+    last = messages[-1]
+    cfg = runtime_config.snapshot()
+    max_iters = max(1, int(cfg.get("max_iterations", 3)))
+    if (
+        isinstance(last, AIMessage)
+        and getattr(last, "tool_calls", None)
+        and int(state.get("iteration", 0)) < max_iters
+    ):
+        return "react_tools"
+    return END
+
+
+def _node_react_tools(state: AgentState) -> Dict[str, Any]:
+    messages = state.get("messages") or []
+    last = messages[-1]
+    tool_calls = getattr(last, "tool_calls", None) or []
+    tool_map = {
+        "search_knowledge_base": search_knowledge_base,
+        "search_web": search_web,
+        "read_webpage": read_webpage,
+    }
+
+    new_tool_msgs: List[ToolMessage] = []
+    citations = list(state.get("citations") or [])
+    display_images = list(state.get("display_images") or [])
+    kb_hits = list(state.get("kb_hits") or [])
+    web_used = bool(state.get("web_used", False))
+    steps = list(state.get("status_log") or [])
+    summaries: List[str] = []
+
+    iteration = int(state.get("iteration", 0)) + 1
+    for tc in tool_calls:
+        name = tc["name"]
+        args = tc.get("args") or {}
+        args_str = json.dumps(args, ensure_ascii=False)
+        steps.append(f"  ↳ [第 {iteration} 轮] 工具入参 {name}({args_str[:120]})")
+        fn = tool_map.get(name)
+        if not fn:
+            out_str = json.dumps({"error": f"Unknown tool {name}"}, ensure_ascii=False)
+            steps.append(f"  ↳ [第 {iteration} 轮] 工具出参：未知工具 {name}")
+        else:
+            out_str = fn.invoke(args)
+            try:
+                parsed = json.loads(out_str)
+            except Exception:
+                parsed = {}
+
+            if name == "search_knowledge_base":
+                new_hits = parsed.get("hits") or []
+                kb_hits.extend(new_hits)
+                display_images = _extract_display_images(new_hits, display_images)
+                for h in new_hits:
+                    c = h.get("citation") or h.get("title")
+                    if c:
+                        citations.append(str(c))
+                if new_hits:
+                    previews = "；".join(
+                        f"《{str(h.get('title') or '')[:16]}》({h.get('score', 0):.2f}): {str(h.get('content') or '').replace(chr(10), ' ')[:40]}..."
+                        for h in new_hits[:2]
+                    )
+                    steps.append(f"  ↳ [第 {iteration} 轮] 工具出参：知识库命中 {len(new_hits)} 条｜{previews}")
+                else:
+                    steps.append(f"  ↳ [第 {iteration} 轮] 工具出参：知识库未命中新条目")
+            elif name == "search_web":
+                web_used = True
+                w_res = parsed.get("results") or []
+                for w in w_res:
+                    if w.get("title") and w.get("url"):
+                        citations.append(f"{w['title']} ({w['url']})")
+                if w_res:
+                    previews = "；".join(
+                        f"《{str(w.get('title') or '')[:18]}》: {str(w.get('content') or w.get('snippet') or '').replace(chr(10), ' ')[:45]}..."
+                        for w in w_res[:2]
+                    )
+                    steps.append(f"  ↳ [第 {iteration} 轮] 工具出参：联网返回 {len(w_res)} 条｜{previews}")
+                else:
+                    steps.append(f"  ↳ [第 {iteration} 轮] 工具出参：联网未返回有效结果")
+            elif name == "read_webpage":
+                web_used = True
+                if parsed.get("url"):
+                    citations.append(str(parsed["url"]))
+                body = str(parsed.get("content") or "").replace("\n", " ").strip()
+                steps.append(f"  ↳ [第 {iteration} 轮] 工具出参：提取正文 {len(body)} 字｜{body[:60]}...")
+
+        new_tool_msgs.append(
+            ToolMessage(content=out_str, tool_call_id=tc["id"], name=name)
+        )
+
+    return {
+        "messages": new_tool_msgs,
+        "citations": citations,
+        "display_images": display_images,
+        "kb_hits": kb_hits,
+        "web_used": web_used,
+        "iteration": iteration,
         "status_log": steps,
     }
 
@@ -255,18 +524,26 @@ def build_caremate_graph():
     builder = StateGraph(AgentState)
     builder.add_node("analyze_input", _node_analyze_input)
     builder.add_node("retrieve_kb", _node_retrieve_kb)
-    builder.add_node("web_search", _node_web_search)
-    builder.add_node("generate_answer", _node_generate_answer)
+    builder.add_node("direct_answer", _node_direct_answer)
+    builder.add_node("prepare_react", _node_prepare_react)
+    builder.add_node("react_agent", _node_react_agent)
+    builder.add_node("react_tools", _node_react_tools)
 
     builder.add_edge(START, "analyze_input")
     builder.add_edge("analyze_input", "retrieve_kb")
     builder.add_conditional_edges(
         "retrieve_kb",
         _route_after_kb,
-        {"web_search": "web_search", "generate_answer": "generate_answer"},
+        {"direct_answer": "direct_answer", "prepare_react": "prepare_react"},
     )
-    builder.add_edge("web_search", "generate_answer")
-    builder.add_edge("generate_answer", END)
+    builder.add_edge("direct_answer", END)
+    builder.add_edge("prepare_react", "react_agent")
+    builder.add_conditional_edges(
+        "react_agent",
+        _route_react,
+        {"react_tools": "react_tools", END: END},
+    )
+    builder.add_edge("react_tools", "react_agent")
     return builder.compile()
 
 
@@ -277,7 +554,7 @@ def run_caremate_agent(
     payload: Dict[str, Any],
     on_status: Optional[Callable[[str, List[str], int], None]] = None,
 ) -> Dict[str, Any]:
-    """Execute the compiled LangGraph workflow and optionally emit per-node statuses."""
+    """Execute the compiled LangGraph workflow and emit per-node status updates."""
     started = time.perf_counter()
     initial_state: AgentState = {
         "query": payload["text"],
@@ -286,26 +563,28 @@ def run_caremate_agent(
         "history_text": payload.get("history_text", ""),
         "image_base64": payload.get("image_base64"),
         "status_log": [],
+        "messages": [],
     }
 
     final_state: Dict[str, Any] = dict(initial_state)
+    emitted_count = 0
     for update in caremate_graph.stream(initial_state, stream_mode="updates"):
         for _node_name, node_out in update.items():
             if isinstance(node_out, dict):
                 final_state.update(node_out)
-                if on_status and node_out.get("status_log"):
+                logs = node_out.get("status_log") or []
+                if on_status and len(logs) > emitted_count:
                     elapsed_ms = int((time.perf_counter() - started) * 1000)
-                    on_status(
-                        node_out["status_log"][-1],
-                        list(final_state.get("citations") or []),
-                        elapsed_ms,
-                    )
+                    cits = list(dict.fromkeys(final_state.get("citations") or []))
+                    for line in logs[emitted_count:]:
+                        on_status(line, cits, elapsed_ms)
+                    emitted_count = len(logs)
 
     duration_ms = int((time.perf_counter() - started) * 1000)
     return {
         "answer": final_state.get("answer", ""),
         "citations": list(dict.fromkeys(final_state.get("citations") or [])),
-        "displayImages": [],
+        "displayImages": final_state.get("display_images") or [],
         "safetyWarnings": final_state.get("safety_warnings") or [],
         "routeMode": final_state.get("route_mode", "fastapi_live"),
         "topScore": float(final_state.get("top_score", 0.0)),

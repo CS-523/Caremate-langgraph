@@ -43,21 +43,31 @@ def fetch_clean_markdown(url: str, max_chars: int = 1800) -> str:
 def search_web_with_extract(
     query: str, max_results: int = 4, fetch_top_n: int = 2
 ) -> List[Dict[str, str]]:
-    """Search via DDGS (with optional Tavily fallback) and extract page bodies."""
+    """Search via DDGS (with query-shortening & Tavily fallback) and extract page bodies."""
     results: List[Dict[str, str]] = []
-    try:
-        raw = list(DDGS().text(query, max_results=max_results))
-        for item in raw:
-            results.append(
-                {
-                    "title": str(item.get("title") or ""),
-                    "url": str(item.get("href") or ""),
-                    "snippet": str(item.get("body") or ""),
-                    "content": "",
-                }
-            )
-    except Exception:
-        results = []
+    queries_to_try = [query.strip()]
+    parts = query.strip().split()
+    if len(parts) > 3:
+        queries_to_try.append(" ".join(parts[:3]))
+    if len(parts) > 2:
+        queries_to_try.append(" ".join(parts[:2]))
+
+    for q in queries_to_try:
+        try:
+            raw = list(DDGS().text(q, max_results=max_results))
+            for item in raw:
+                results.append(
+                    {
+                        "title": str(item.get("title") or ""),
+                        "url": str(item.get("href") or ""),
+                        "snippet": str(item.get("body") or ""),
+                        "content": "",
+                    }
+                )
+            if results:
+                break
+        except Exception:
+            results = []
 
     if not results and os.getenv("TAVILY_API_KEY"):
         try:
