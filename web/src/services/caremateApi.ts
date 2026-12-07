@@ -133,6 +133,7 @@ export async function checkBackendHealth(
           gradioMounted?: boolean;
           asrPipeline?: BackendHealthStatus['asrPipeline'];
           baiduVisionConfigured?: boolean;
+          runtimeRules?: BackendHealthStatus['runtimeRules'];
         };
         if (data.mode === 'fastapi') {
           return {
@@ -145,6 +146,7 @@ export async function checkBackendHealth(
             gradioMounted: Boolean(data.gradioMounted),
             asrPipeline: data.asrPipeline,
             baiduVisionConfigured: Boolean(data.baiduVisionConfigured),
+            runtimeRules: data.runtimeRules,
           };
         }
       }
@@ -166,6 +168,7 @@ export async function checkBackendHealth(
           gradioMounted?: boolean;
           asrPipeline?: BackendHealthStatus['asrPipeline'];
           baiduVisionConfigured?: boolean;
+          runtimeRules?: BackendHealthStatus['runtimeRules'];
         };
         return {
           mode: 'fastapi',
@@ -177,6 +180,7 @@ export async function checkBackendHealth(
           gradioMounted: Boolean(data.gradioMounted),
           asrPipeline: data.asrPipeline,
           baiduVisionConfigured: Boolean(data.baiduVisionConfigured),
+          runtimeRules: data.runtimeRules,
         };
       }
       return {
@@ -213,7 +217,7 @@ export async function queryFastapiKbItems(
   settings: CareMateSettings,
   sameOriginFastapi: boolean | undefined,
   params: {
-    collection?: 'all' | 'text_chunks' | 'video_segments' | 'images' | 'crawled_notes';
+    collection?: 'all' | 'text_chunks' | 'video_segments' | 'images' | 'crawled_notes' | 'case_memory';
     domain?: CareDomain;
     q?: string;
     offset?: number;
@@ -545,11 +549,13 @@ export async function createFastapiKbNote(
     title: string;
     content: string;
     domain: 'fish' | 'flower';
-    collection?: 'crawled_notes' | 'text_chunks';
+    collection?: 'crawled_notes' | 'text_chunks' | 'case_memory';
     chapter?: string;
     citation?: string;
     source_label?: string;
     chunk_tokens?: number;
+    feedback?: 'positive' | 'negative';
+    verified_citations?: string[];
   },
   sameOriginFastapi?: boolean,
 ): Promise<{
@@ -596,6 +602,49 @@ export async function toggleFastapiKbItem(
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
     throw new Error(data.detail || `切换启用状态失败 (HTTP ${resp.status})`);
+  }
+  return data;
+}
+
+export async function addDomainKeyword(
+  settings: CareMateSettings,
+  domain: 'fish' | 'flower',
+  keyword: string,
+  sameOriginFastapi?: boolean,
+): Promise<{ ok: boolean; domainKeywords: NonNullable<BackendHealthStatus['runtimeRules']>['domainKeywords'] }> {
+  const base = await resolveFastapiBaseWithProbe(settings, sameOriginFastapi);
+  if (base === null) {
+    throw new Error('当前为预览模式，未连接 FastAPI 后端');
+  }
+  const resp = await fetch(`${base}/api/rules/keywords`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ domain, keyword }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data.detail || `添加关键词失败 (HTTP ${resp.status})`);
+  }
+  return data;
+}
+
+export async function deleteDomainKeyword(
+  settings: CareMateSettings,
+  domain: 'fish' | 'flower',
+  keyword: string,
+  sameOriginFastapi?: boolean,
+): Promise<{ ok: boolean; domainKeywords: NonNullable<BackendHealthStatus['runtimeRules']>['domainKeywords'] }> {
+  const base = await resolveFastapiBaseWithProbe(settings, sameOriginFastapi);
+  if (base === null) {
+    throw new Error('当前为预览模式，未连接 FastAPI 后端');
+  }
+  const qs = new URLSearchParams({ domain, keyword });
+  const resp = await fetch(`${base}/api/rules/keywords?${qs.toString()}`, {
+    method: 'DELETE',
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data.detail || `删除关键词失败 (HTTP ${resp.status})`);
   }
   return data;
 }

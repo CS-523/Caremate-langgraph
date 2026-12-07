@@ -4,6 +4,7 @@ third_party/
 # Local vector database & runtime data
 qdrant_storage/
 /data/
+/media/
 logs/
 *.jsonl
 

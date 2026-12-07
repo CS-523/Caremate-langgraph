@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 CareDomain = Literal["auto", "fish", "flower"]
 StrictDomain = Literal["fish", "flower"]
 KnowledgeCollection = Literal[
-    "text_chunks", "video_segments", "images", "crawled_notes"
+    "text_chunks", "video_segments", "images", "crawled_notes", "case_memory"
 ]
 
 
@@ -56,11 +56,13 @@ class CreateKbNoteRequest(BaseModel):
     title: str
     content: str
     domain: StrictDomain = "fish"
-    collection: Literal["crawled_notes", "text_chunks"] = "crawled_notes"
+    collection: Literal["crawled_notes", "text_chunks", "case_memory"] = "crawled_notes"
     chapter: Optional[str] = None
     citation: Optional[str] = None
     source_label: Optional[str] = None
     chunk_tokens: int = Field(default=400, ge=50, le=4000)
+    feedback: Optional[Literal["positive", "negative"]] = None
+    verified_citations: Optional[List[str]] = None
 
 
 class ToggleKbItemRequest(BaseModel):
@@ -71,3 +73,8 @@ class BilibiliIngestRequest(BaseModel):
     bvid: str
     domain: StrictDomain = "fish"
     window_sec: int = 45
+
+
+class DomainKeywordRequest(BaseModel):
+    domain: StrictDomain
+    keyword: str = Field(..., min_length=1, max_length=20)

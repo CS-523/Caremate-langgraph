@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import logging
 import os
 import re
 import subprocess
@@ -16,6 +17,8 @@ import requests
 from app.config import PROJECT_ROOT, get_asr_pipeline_status, runtime_config
 from app.kb_store import kb_store
 
+
+logger = logging.getLogger(__name__)
 
 _BILI_HEADERS = {
     "User-Agent": (
@@ -60,7 +63,8 @@ def _search_bili_via_ddgs(keyword: str, domain: str) -> List[Dict[str, Any]]:
         from ddgs import DDGS
 
         raw = list(DDGS().text(f"site:bilibili.com/video {keyword}", max_results=10))
-    except Exception:
+    except Exception as exc:
+        logger.warning("DDGS B站兜底检索失败 (keyword=%s): %s", keyword, exc)
         return []
 
     items: List[Dict[str, Any]] = []
@@ -186,7 +190,7 @@ def _safe_json(resp: requests.Response) -> Dict[str, Any]:
 
 
 def _run_local_asr_fallback(
-    bvid: str, window_sec: int, cookie: str = ""
+    bvid: str, window_sec: int, cookie: str = "", with_media: bool = False
 ) -> tuple[List[Dict[str, Any]], Dict[str, Any], str]:
     ingest_py = os.getenv(
         "CAREMATE_INGEST_PYTHON",
@@ -215,6 +219,9 @@ def _run_local_asr_fallback(
     ]
     if cookie.strip():
         cmd.extend(["--cookie", cookie.strip()])
+    if with_media:
+        media_dir = PROJECT_ROOT / "media" / "video_frames" / bvid
+        cmd.extend(["--media-dir", str(media_dir)])
 
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
     lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
@@ -231,7 +238,11 @@ def _run_local_asr_fallback(
 
 
 def get_bilibili_video_details(
-    bvid: str, window_sec: int = 45, cookie: str = "", allow_asr: bool = True
+    bvid: str,
+    window_sec: int = 45,
+    cookie: str = "",
+    allow_asr: bool = True,
+    with_media: bool = False,
 ) -> Dict[str, Any]:
     view_url = "https://api.bilibili.com/x/web-interface/view"
     resp = requests.get(
@@ -290,11 +301,14 @@ def get_bilibili_video_details(
                         if segments:
                             subtitle_status = f"已获取 CC 字幕，按 {window_sec}s 聚合为 {len(segments)} 个片段"
                             break
-            except Exception:
+            except Exception as exc:
+                logger.warning("B站 CC 字幕拉取失败 (%s, bvid=%s): %s", player_ep, bvid, exc)
                 continue
 
     if not segments and allow_asr and get_asr_pipeline_status().get("ready"):
-        asr_segs, asr_meta, asr_err = _run_local_asr_fallback(bvid, window_sec, cookie)
+        asr_segs, asr_meta, asr_err = _run_local_asr_fallback(
+            bvid, window_sec, cookie, with_media=with_media
+        )
         if asr_meta:
             if title == bvid and asr_meta.get("title"):
                 title = str(asr_meta["title"])
@@ -468,11 +482,21 @@ def poll_bili_qrcode(qrcode_key: str) -> Dict[str, Any]:
 def ingest_bilibili_video(
     bvid: str, domain: str, window_sec: int = 45, cookie: str = ""
 ) -> Dict[str, Any]:
-    details = get_bilibili_video_details(bvid, window_sec=window_sec, cookie=cookie)
+    details = get_bilibili_video_details(
+        bvid, window_sec=window_sec, cookie=cookie, with_media=True
+    )
     segments = details.get("segments") or []
     created = 0
+    images_created = 0
     if segments:
         for seg in segments:
+            extra: Dict[str, Any] = {
+                "bvid": bvid,
+                "url": seg["deepUrl"],
+                "timestampRange": seg["timestamp"],
+            }
+            if seg.get("imageUrl"):
+                extra["imageUrl"] = seg["imageUrl"]
             recs = kb_store.add_chunks(
                 title=f"{details['title']} [{seg['timestamp']}]",
                 content=seg["text"],
@@ -480,13 +504,25 @@ def ingest_bilibili_video(
                 collection="video_segments",
                 citation=f"B站 {bvid} ({seg['timestamp']})",
                 source_label=f"Bilibili · {details['uploader']}",
-                extra_metadata={
-                    "bvid": bvid,
-                    "url": seg["deepUrl"],
-                    "timestampRange": seg["timestamp"],
-                },
+                extra_metadata=extra,
             )
             created += len(recs)
+            if seg.get("imageUrl"):
+                img_recs = kb_store.add_chunks(
+                    title=f"{details['title']} 关键画面 [{seg['timestamp']}]",
+                    content=seg["text"][:300],
+                    domain=domain,
+                    collection="images",
+                    citation=f"B站 {bvid} ({seg['timestamp']})",
+                    source_label=f"Bilibili 视频帧 · {details['uploader']}",
+                    extra_metadata={
+                        "bvid": bvid,
+                        "url": seg["deepUrl"],
+                        "timestampRange": seg["timestamp"],
+                        "imageUrl": seg["imageUrl"],
+                    },
+                )
+                images_created += len(img_recs)
     else:
         summary_text = f"视频标题：{details['title']}\nUP主：{details['uploader']}\n简介：{details['desc']}"
         recs = kb_store.add_chunks(
@@ -502,6 +538,10 @@ def ingest_bilibili_video(
 
     return {
         "ok": True,
-        "chunksCreated": created,
-        "message": f"已将 {details['title']} 写入向量库（新增 {created} 条片段）",
+        "chunksCreated": created + images_created,
+        "message": (
+            f"已将 {details['title']} 写入向量库（新增 {created} 条语音片段"
+            + (f"、{images_created} 张关键帧/GIF" if images_created else "")
+            + "）"
+        ),
     }

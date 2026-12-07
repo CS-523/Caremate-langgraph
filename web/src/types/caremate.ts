@@ -3,7 +3,7 @@ export type StrictDomain = 'fish' | 'flower';
 
 export type WorkspaceTab = 'agent' | 'explore' | 'kb' | 'settings';
 
-export type KnowledgeCollection = 'text_chunks' | 'video_segments' | 'images' | 'crawled_notes';
+export type KnowledgeCollection = 'text_chunks' | 'video_segments' | 'images' | 'crawled_notes' | 'case_memory';
 
 export interface DisplayImageItem {
   id: string;
@@ -147,6 +147,40 @@ export interface AsrPipelineStatus {
   }>;
 }
 
+export interface RuntimeRulesSummary {
+  domainKeywords: {
+    fish: string[];
+    flower: string[];
+    fishLearned?: string[];
+    flowerLearned?: string[];
+    learnedCount: number;
+  };
+  safetyRules: Array<{
+    keywords: string[];
+    warning: string;
+  }>;
+  retrieval: {
+    denseWeight: number;
+    lexicalWeight: number;
+    fallbackHashWeight: number;
+    fallbackLexWeight: number;
+    vectorDim: number;
+  };
+  webSearch: {
+    maxResults: number;
+    fetchTopN: number;
+    maxExtractChars: number;
+  };
+  videoMedia: {
+    sceneThreshold: number;
+    minGifSec: number;
+    maxGifSec: number;
+    gifFps: number;
+    gifScaleWidth: number;
+    maxVideoHeight: number;
+  };
+}
+
 export interface BackendHealthStatus {
   mode: 'fastapi' | 'preview';
   connected: boolean;
@@ -157,9 +191,11 @@ export interface BackendHealthStatus {
     images: number;
     videoSegments: number;
     crawledNotes: number;
+    caseMemory?: number;
   };
   gradioMounted?: boolean;
   sameOriginFastapi?: boolean;
   asrPipeline?: AsrPipelineStatus;
   baiduVisionConfigured?: boolean;
+  runtimeRules?: RuntimeRulesSummary;
 }

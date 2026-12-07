@@ -67,6 +67,11 @@ const COLLECTION_META: Record<
     sub: 'crawler / notes',
     icon: MessageSquareText,
   },
+  case_memory: {
+    label: '历史诊断记忆',
+    sub: 'case_memory (低权参考)',
+    icon: MessageSquareText,
+  },
 };
 
 export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
@@ -150,6 +155,7 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
       video_segments: items.filter((i) => i.collection === 'video_segments').length,
       images: items.filter((i) => i.collection === 'images').length,
       crawled_notes: items.filter((i) => i.collection === 'crawled_notes').length,
+      case_memory: items.filter((i) => i.collection === 'case_memory').length,
     };
     if (!backendStats) return localCounts;
     return {
@@ -157,6 +163,7 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
       video_segments: Math.max(localCounts.video_segments, backendStats.videoSegments),
       images: Math.max(localCounts.images, backendStats.images),
       crawled_notes: Math.max(localCounts.crawled_notes, backendStats.crawledNotes),
+      case_memory: Math.max(localCounts.case_memory, backendStats.caseMemory ?? 0),
     };
   }, [items, backendStats]);
 
@@ -278,6 +285,7 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
                   { id: 'video_segments', label: '视频分段' },
                   { id: 'images', label: '图鉴' },
                   { id: 'crawled_notes', label: '贴吧/笔记' },
+                  { id: 'case_memory', label: '历史记忆' },
                 ] as const
               ).map((t) => (
                 <button

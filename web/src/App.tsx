@@ -199,7 +199,10 @@ export default function App() {
     const today = new Date().toISOString().slice(0, 10);
     const domain = turn.domain === 'flower' ? 'flower' : 'fish';
     const title = `诊断归档：${questionText.slice(0, 32)}`;
-    const citation = `CareMate 诊断记录 · ${today}`;
+    const hasCitations = Boolean(turn.citations && turn.citations.length > 0);
+    const citation = hasCitations
+      ? `CareMate 诊断记录 · ${today}`
+      : `CareMate 历史诊断（未经人工核验）· ${today}`;
 
     if (health.mode === 'fastapi' && health.connected) {
       await createFastapiKbNote(
@@ -208,9 +211,13 @@ export default function App() {
           title,
           content: turn.content,
           domain,
-          collection: 'crawled_notes',
+          collection: 'case_memory',
           citation,
-          source_label: 'Agent 最优解归档',
+          source_label: hasCitations
+            ? '已核验历史诊断'
+            : '[历史诊断记录 - 未经人工核验]',
+          feedback: 'positive',
+          verified_citations: turn.citations || [],
         },
         health.sameOriginFastapi,
       );

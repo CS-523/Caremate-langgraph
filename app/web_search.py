@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 from typing import Any, Dict, List
 from urllib.parse import urlparse
@@ -10,6 +11,8 @@ from urllib.parse import urlparse
 import requests
 import trafilatura
 from ddgs import DDGS
+
+logger = logging.getLogger(__name__)
 
 
 _HEADERS = {
@@ -36,7 +39,8 @@ def fetch_clean_markdown(url: str, max_chars: int = 1800) -> str:
         if not extracted:
             return ""
         return extracted.strip()[:max_chars]
-    except Exception:
+    except Exception as exc:
+        logger.warning("网页正文提取失败 (%s): %s", url, exc)
         return ""
 
 
@@ -66,7 +70,8 @@ def search_web_with_extract(
                 )
             if results:
                 break
-        except Exception:
+        except Exception as exc:
+            logger.warning("DDGS 检索失败 (query=%s): %s", q, exc)
             results = []
 
     if not results and os.getenv("TAVILY_API_KEY"):
@@ -84,8 +89,8 @@ def search_web_with_extract(
                         "content": "",
                     }
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Tavily 检索失败 (query=%s): %s", query, exc)
 
     for item in results[:fetch_top_n]:
         body = fetch_clean_markdown(item["url"])
@@ -110,7 +115,8 @@ def search_tieba_and_forums(
     cards: List[Dict[str, Any]] = []
     try:
         raw = list(DDGS().text(query, max_results=8))
-    except Exception:
+    except Exception as exc:
+        logger.warning("贴吧/论坛检索失败 (query=%s): %s", query, exc)
         raw = []
 
     for item in raw:

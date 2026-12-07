@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 import hashlib
+import logging
 import math
 import re
 import uuid
@@ -30,8 +31,17 @@ COLLECTIONS: Tuple[str, ...] = (
     "video_segments",
     "images",
     "crawled_notes",
+    "case_memory",
 )
+CORE_COLLECTIONS: Tuple[str, ...] = (
+    "text_chunks",
+    "video_segments",
+    "images",
+    "crawled_notes",
+)
+CASE_MEMORY_WEIGHT = 0.60
 VECTOR_DIM = 1024
+logger = logging.getLogger(__name__)
 
 
 def _now_iso() -> str:
@@ -87,8 +97,8 @@ def _embed_text(text: str) -> Tuple[List[float], str]:
                 if isinstance(vec, list) and len(vec) == VECTOR_DIM:
                     norm = math.sqrt(sum(float(v) * float(v) for v in vec)) or 1.0
                     return [float(v) / norm for v in vec], "dense"
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Embedding 服务 (%s) 调用失败，回退至本地哈希向量: %s", endpoint, exc)
     return _hash_embed(text, dim=VECTOR_DIM), "hash_fallback"
 
 
@@ -183,6 +193,7 @@ class CareMateKBStore:
                 "images": counts["images"],
                 "videoSegments": counts["video_segments"],
                 "crawledNotes": counts["crawled_notes"],
+                "caseMemory": counts["case_memory"],
             }
 
         return self._run(_op)
@@ -371,6 +382,11 @@ class CareMateKBStore:
                         query, f"{rec['title']} {rec['content']}"
                     )
                     combined = round(w_vec * vec_score + w_lex * lex_score, 4)
+                    if col == "case_memory":
+                        combined = round(combined * CASE_MEMORY_WEIGHT, 4)
+                        if "[历史诊断记录" not in str(rec.get("content") or ""):
+                            rec["content"] = f"[历史诊断记录 - 未经人工核验]\n{rec.get('content', '')}"
+                        rec["sourceLabel"] = "[历史诊断记录 - 未经人工核验]"
                     rec["score"] = combined
                     rec["embedMode"] = embed_mode
                     found.append(rec)

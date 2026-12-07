@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import threading
 import time
@@ -49,6 +50,7 @@ class AgentState(TypedDict, total=False):
     route_mode: str
     answer: str
     iteration: int
+    seen_tool_calls: List[str]
     status_log: List[str]
     messages: Annotated[List[BaseMessage], add_messages]
 
@@ -80,6 +82,7 @@ _SAFETY_RULES = [
 _DOMAIN_KEYWORDS_FILE = PROJECT_ROOT / "domain_keywords.json"
 _KW_LOCK = threading.Lock()
 _STOPWORDS = {"怎么办", "怎么", "为什么", "如何", "什么", "可以", "请问", "养护", "问题", "原因"}
+logger = logging.getLogger(__name__)
 
 
 def _load_domain_keywords() -> Tuple[Set[str], Set[str]]:
@@ -91,8 +94,8 @@ def _load_domain_keywords() -> Tuple[Set[str], Set[str]]:
             if isinstance(data, dict):
                 fish.update(str(w).strip() for w in data.get("fish", []) if w)
                 flower.update(str(w).strip() for w in data.get("flower", []) if w)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("读取动态领域词表失败 (%s): %s", _DOMAIN_KEYWORDS_FILE, exc)
     return fish, flower
 
 
@@ -107,8 +110,8 @@ def _save_learned_keywords(domain: str, candidates: List[str]) -> List[str]:
                 if isinstance(loaded, dict):
                     saved["fish"] = list(loaded.get("fish") or [])
                     saved["flower"] = list(loaded.get("flower") or [])
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("解析动态领域词表失败，将重置 (%s): %s", _DOMAIN_KEYWORDS_FILE, exc)
         existing = set(_FISH_HINTS if domain == "fish" else _FLOWER_HINTS) | set(saved[domain])
         added: List[str] = []
         for raw in candidates:
@@ -159,9 +162,96 @@ def _detect_domain(
             if dom in ("fish", "flower"):
                 added = _save_learned_keywords(dom, list(kws) if isinstance(kws, list) else [])
                 return dom, "大模型分类并更新规则", added
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("大模型领域分类兜底失败，将使用通用兜底: %s", exc)
     return "auto", "通用兜底", []
+
+
+def _get_learned_keywords_dict() -> Dict[str, List[str]]:
+    saved: Dict[str, List[str]] = {"fish": [], "flower": []}
+    if _DOMAIN_KEYWORDS_FILE.is_file():
+        try:
+            loaded = json.loads(_DOMAIN_KEYWORDS_FILE.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                saved["fish"] = [str(w).strip() for w in (loaded.get("fish") or []) if str(w).strip()]
+                saved["flower"] = [str(w).strip() for w in (loaded.get("flower") or []) if str(w).strip()]
+        except Exception as exc:
+            logger.warning("读取动态领域词表失败 (%s): %s", _DOMAIN_KEYWORDS_FILE, exc)
+    return saved
+
+
+def add_domain_keyword(domain: str, keyword: str) -> Dict[str, Any]:
+    """Manually add a domain keyword to domain_keywords.json and return updated summary."""
+    w = str(keyword or "").strip()
+    if domain not in ("fish", "flower"):
+        raise ValueError("领域必须为 fish 或 flower")
+    if len(w) < 1 or len(w) > 20:
+        raise ValueError("关键词长度需在 1~20 字之间")
+    builtin = set(_FISH_HINTS if domain == "fish" else _FLOWER_HINTS)
+    if w in builtin:
+        raise ValueError(f"「{w}」已是内置规则词，无需重复添加")
+    with _KW_LOCK:
+        saved = _get_learned_keywords_dict()
+        if w not in saved[domain]:
+            saved[domain].append(w)
+            _DOMAIN_KEYWORDS_FILE.write_text(
+                json.dumps(saved, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+    return get_runtime_rules_summary()["domainKeywords"]
+
+
+def delete_domain_keyword(domain: str, keyword: str) -> Dict[str, Any]:
+    """Delete a dynamic keyword from domain_keywords.json."""
+    w = str(keyword or "").strip()
+    if domain not in ("fish", "flower"):
+        raise ValueError("领域必须为 fish 或 flower")
+    with _KW_LOCK:
+        saved = _get_learned_keywords_dict()
+        if w not in saved[domain]:
+            raise ValueError(f"「{w}」不是动态新增词（内置基础词不可删除）")
+        saved[domain] = [x for x in saved[domain] if x != w]
+        _DOMAIN_KEYWORDS_FILE.write_text(
+            json.dumps(saved, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    return get_runtime_rules_summary()["domainKeywords"]
+
+
+def get_runtime_rules_summary() -> Dict[str, Any]:
+    """Return built-in & learned rules/thresholds for frontend visibility."""
+    fish_kws, flower_kws = _load_domain_keywords()
+    learned = _get_learned_keywords_dict()
+    return {
+        "domainKeywords": {
+            "fish": sorted(fish_kws),
+            "flower": sorted(flower_kws),
+            "fishLearned": learned["fish"],
+            "flowerLearned": learned["flower"],
+            "learnedCount": len(learned["fish"]) + len(learned["flower"]),
+        },
+        "safetyRules": [
+            {"keywords": list(kws), "warning": msg} for kws, msg in _SAFETY_RULES
+        ],
+        "retrieval": {
+            "denseWeight": 0.72,
+            "lexicalWeight": 0.28,
+            "fallbackHashWeight": 0.45,
+            "fallbackLexWeight": 0.55,
+            "vectorDim": 1024,
+        },
+        "webSearch": {
+            "maxResults": 4,
+            "fetchTopN": 2,
+            "maxExtractChars": 1800,
+        },
+        "videoMedia": {
+            "sceneThreshold": 27.0,
+            "minGifSec": 2.0,
+            "maxGifSec": 10.0,
+            "gifFps": 6,
+            "gifScaleWidth": 360,
+            "maxVideoHeight": 480,
+        },
+    }
 
 
 def _clean_answer(text: str) -> str:
@@ -271,6 +361,7 @@ def _node_analyze_input(state: AgentState) -> Dict[str, Any]:
         cfg = runtime_config.snapshot()
         analysis_parts: List[str] = []
 
+        baidu_hint = ""
         if is_baidu_vision_configured():
             try:
                 b_res = identify_species_baidu_b64(
@@ -283,6 +374,7 @@ def _node_analyze_input(state: AgentState) -> Dict[str, Any]:
                         f"{it['name']}({it['score']:.2f})"
                         for it in (b_res.get("items") or [])[:2]
                     )
+                    baidu_hint = top_names
                     steps.append(f"百度以图定种命中：{top_names}")
                 else:
                     steps.append(f"百度以图定种：{b_res.get('summary', '未命中')}")
@@ -296,15 +388,14 @@ def _node_analyze_input(state: AgentState) -> Dict[str, Any]:
         )
         try:
             vlm = _build_llm(cfg["vlm_model"], temperature=0.2)
+            vlm_prompt = (
+                f"百度以图定种候选物种：{baidu_hint}。请优先参考该物种识别结果，重点描述图片中生物的形态细节、体表症状与水质/环境特征，输出 3-5 个用于检索养护知识的中文关键词；切勿随意编造冲突物种。"
+                if baidu_hint
+                else "请简明识别图片中的观赏鱼或植物品种、核心症状/异常特征，以及可能的环境问题，输出 3-5 个便于知识库检索的中文关键词。"
+            )
             msg = HumanMessage(
                 content=[
-                    {
-                        "type": "text",
-                        "text": (
-                            "请简明识别图片中的观赏鱼或植物品种、核心症状/异常特征，以及可能的环境问题，"
-                            "输出 3-5 个便于知识库检索的中文关键词。用户问题：" + query
-                        ),
-                    },
+                    {"type": "text", "text": f"{vlm_prompt} 用户问题：{query}"},
                     {"type": "image_url", "image_url": {"url": data_url}},
                 ]
             )
@@ -404,9 +495,10 @@ def _build_system_prompt(allow_web: bool, has_kb: bool) -> str:
         "你是 CareMate 多模态智能养护助手，专注观赏鱼养殖与家庭养花护植。\n"
         f"{tools_desc}\n"
         "回答规范：\n"
-        "1. 若已有足够依据（或最多尝试 1～2 次精简关键词联网后仍无新结果），请立即停止调用工具，直接结合图像识别与专业养护知识给出结构化中文解答：原因分析 → 分步实操建议；\n"
-        "2. 涉及用药或植物毒性时必须明确提示剂量核对与安全风险；\n"
-        "3. 信息不足时请诚实说明需补充观察的指标，切勿编造引用。"
+        "1. 若上下文中已有【百度以图定种】结果，物种定名请优先以百度识图结果为准，再用本地知识库或联网补充该物种的饲养/诊疗细节，切勿无视百度结果自行改判为其他无关物种；\n"
+        "2. 若已有足够依据（或最多尝试 1～2 次精简关键词联网后仍无新结果），请立即停止调用工具，直接结合图像识别与专业养护知识给出结构化中文解答：原因分析 → 分步实操建议；\n"
+        "3. 涉及用药或植物毒性时必须明确提示剂量核对与安全风险；\n"
+        "4. 信息不足时请诚实说明需补充观察的指标，切勿编造引用。"
         + ("" if has_kb else "\n（注：当前本地知识库未命中高相关条目，请先用 2～3 个核心词尝试一次检索，无结果则直接专业作答。）")
     )
 
@@ -569,11 +661,26 @@ def _node_react_tools(state: AgentState) -> Dict[str, Any]:
     steps = list(state.get("status_log") or [])
     summaries: List[str] = []
 
+    seen_calls = list(state.get("seen_tool_calls") or [])
     iteration = int(state.get("iteration", 0)) + 1
     for tc in tool_calls:
         name = tc["name"]
         args = tc.get("args") or {}
         args_str = json.dumps(args, ensure_ascii=False)
+        call_sig = f"{name}:{json.dumps(args, sort_keys=True, ensure_ascii=False)}"
+        if call_sig in seen_calls:
+            out_str = json.dumps(
+                {
+                    "note": "该完全相同的工具查询已执行过且无更多新结果，请更换不同关键词或立即停止调用工具，直接综合已有信息作答。"
+                },
+                ensure_ascii=False,
+            )
+            steps.append(f"  ↳ [第 {iteration} 轮] 拦截重复工具调用：{name}({args_str[:80]})")
+            new_tool_msgs.append(
+                ToolMessage(content=out_str, tool_call_id=tc["id"], name=name)
+            )
+            continue
+        seen_calls.append(call_sig)
         steps.append(f"  ↳ [第 {iteration} 轮] 工具入参 {name}({args_str[:120]})")
         fn = tool_map.get(name)
         if not fn:
@@ -634,6 +741,7 @@ def _node_react_tools(state: AgentState) -> Dict[str, Any]:
         "kb_hits": kb_hits,
         "web_used": web_used,
         "iteration": iteration,
+        "seen_tool_calls": seen_calls,
         "status_log": steps,
     }
 

@@ -11,6 +11,8 @@ import {
 } from 'lucide-react';
 import { DEFAULT_SETTINGS } from '../data/seedData';
 import {
+  addDomainKeyword,
+  deleteDomainKeyword,
   EndpointProbeResult,
   hasBiliCredentials,
   syncSettingsToFastapi,
@@ -53,6 +55,43 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     embedding?: EndpointProbeResult;
   } | null>(null);
   const [feedback, setFeedback] = useState('');
+  const [newFishKw, setNewFishKw] = useState('');
+  const [newFlowerKw, setNewFlowerKw] = useState('');
+  const [kwBusy, setKwBusy] = useState(false);
+  const [kwMsg, setKwMsg] = useState('');
+
+  const handleAddKeyword = async (domain: 'fish' | 'flower') => {
+    const raw = (domain === 'fish' ? newFishKw : newFlowerKw).trim();
+    if (!raw || kwBusy) return;
+    setKwBusy(true);
+    setKwMsg('');
+    try {
+      await addDomainKeyword(draft, domain, raw, health.sameOriginFastapi);
+      if (domain === 'fish') setNewFishKw('');
+      else setNewFlowerKw('');
+      await onTestHealth(draft);
+      setKwMsg(`已添加「${raw}」到${domain === 'fish' ? '养鱼' : '养花'}规则表并立即生效。`);
+    } catch (err) {
+      setKwMsg(err instanceof Error ? err.message : '添加失败');
+    } finally {
+      setKwBusy(false);
+    }
+  };
+
+  const handleDeleteKeyword = async (domain: 'fish' | 'flower', kw: string) => {
+    if (kwBusy) return;
+    setKwBusy(true);
+    setKwMsg('');
+    try {
+      await deleteDomainKeyword(draft, domain, kw, health.sameOriginFastapi);
+      await onTestHealth(draft);
+      setKwMsg(`已移除动态规则词「${kw}」。`);
+    } catch (err) {
+      setKwMsg(err instanceof Error ? err.message : '删除失败');
+    } finally {
+      setKwBusy(false);
+    }
+  };
 
   const handleSave = async () => {
     setSaving(true);
@@ -591,7 +630,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 onChange={(e) =>
                   setDraft({ ...draft, baiduApiKey: e.target.value })
                 }
-                placeholder="API Key（例如 eViL5...）"
+                placeholder={
+                  health.baiduVisionConfigured
+                    ? '••••••••••••••••（后端已保存，留空保持不变）'
+                    : 'API Key（例如 eViL5...）'
+                }
                 className="w-full rounded-lg border border-[#D8D1C4] bg-white px-3 py-2 text-xs font-mono text-[#1B2420] focus:outline-none focus:border-[#1E4D3B]"
               />
               <input
@@ -600,7 +643,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 onChange={(e) =>
                   setDraft({ ...draft, baiduSecretKey: e.target.value })
                 }
-                placeholder="Secret Key（例如 zVI58...）"
+                placeholder={
+                  health.baiduVisionConfigured
+                    ? '••••••••••••••••（后端已保存，留空保持不变）'
+                    : 'Secret Key（例如 zVI58...）'
+                }
                 className="w-full rounded-lg border border-[#D8D1C4] bg-white px-3 py-2 text-xs font-mono text-[#1B2420] focus:outline-none focus:border-[#1E4D3B]"
               />
             </div>
@@ -867,6 +914,182 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </label>
           ))}
         </div>
+      </section>
+
+      {/* Section 5: Backend Built-in Rules & Thresholds */}
+      <section className="bg-white border border-[#E2DDD3] rounded-xl p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#EFECE5]">
+          <div className="flex items-center gap-1.5">
+            <h3 className="text-sm font-semibold text-[#1B2420]">
+              05. 后端内置运行规则与词表（实时读取）
+            </h3>
+            <HelpTooltip
+              title="内置规则透明度"
+              description="展示后端当前生效的混合检索权重、联网抓取上限、视频抽帧 GIF 参数、领域关键词表（含大模型自动沉淀的新词）以及安全用药规则。"
+              recommended="由后端 /api/health 实时同步"
+            />
+          </div>
+          {health.runtimeRules ? (
+            <span className="text-[11px] px-2 py-0.5 rounded-full bg-[#EAF4EE] text-[#1E4D3B] font-medium">
+              已同步后端规则（动态新增词 {health.runtimeRules.domainKeywords.learnedCount} 个）
+            </span>
+          ) : (
+            <span className="text-[11px] px-2 py-0.5 rounded-full bg-[#F3EFE6] text-[#5A6760]">
+              连接 FastAPI 后实时读取
+            </span>
+          )}
+        </div>
+
+        {health.runtimeRules ? (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <div className="p-3 rounded-lg bg-[#FAF8F4] border border-[#E6E1D6] space-y-1">
+                <p className="text-xs font-semibold text-[#1B2420]">混合检索权重</p>
+                <p className="text-[11px] text-[#5A6760]">
+                  Dense 向量 {health.runtimeRules.retrieval.denseWeight} + 词法{' '}
+                  {health.runtimeRules.retrieval.lexicalWeight}（{health.runtimeRules.retrieval.vectorDim} 维）
+                </p>
+                <p className="text-[11px] text-[#839089]">
+                  哈希兜底：{health.runtimeRules.retrieval.fallbackHashWeight} /{' '}
+                  {health.runtimeRules.retrieval.fallbackLexWeight}
+                </p>
+              </div>
+
+              <div className="p-3 rounded-lg bg-[#FAF8F4] border border-[#E6E1D6] space-y-1">
+                <p className="text-xs font-semibold text-[#1B2420]">联网与正文抓取</p>
+                <p className="text-[11px] text-[#5A6760]">
+                  每次最多 {health.runtimeRules.webSearch.maxResults} 条结果 · 精读前{' '}
+                  {health.runtimeRules.webSearch.fetchTopN} 篇
+                </p>
+                <p className="text-[11px] text-[#839089]">
+                  单篇正文截断：{health.runtimeRules.webSearch.maxExtractChars} 字
+                </p>
+              </div>
+
+              <div className="p-3 rounded-lg bg-[#FAF8F4] border border-[#E6E1D6] space-y-1">
+                <p className="text-xs font-semibold text-[#1B2420]">视频抽帧与 GIF</p>
+                <p className="text-[11px] text-[#5A6760]">
+                  PySceneDetect 阈值 {health.runtimeRules.videoMedia.sceneThreshold} ·{' '}
+                  {health.runtimeRules.videoMedia.minGifSec}–{health.runtimeRules.videoMedia.maxGifSec}s
+                </p>
+                <p className="text-[11px] text-[#839089]">
+                  {health.runtimeRules.videoMedia.gifFps} fps · {health.runtimeRules.videoMedia.gifScaleWidth}px · ≤
+                  {health.runtimeRules.videoMedia.maxVideoHeight}p
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {(
+                [
+                  {
+                    domain: 'fish' as const,
+                    title: '养鱼领域关键词',
+                    list: health.runtimeRules.domainKeywords.fish,
+                    learned: new Set(health.runtimeRules.domainKeywords.fishLearned || []),
+                    inputVal: newFishKw,
+                    setInputVal: setNewFishKw,
+                    placeholder: '新增养鱼关键词（如 斗鱼、水霉）',
+                  },
+                  {
+                    domain: 'flower' as const,
+                    title: '养花领域关键词',
+                    list: health.runtimeRules.domainKeywords.flower,
+                    learned: new Set(health.runtimeRules.domainKeywords.flowerLearned || []),
+                    inputVal: newFlowerKw,
+                    setInputVal: setNewFlowerKw,
+                    placeholder: '新增养花关键词（如 龟背竹、介壳虫）',
+                  },
+                ] as const
+              ).map((group) => (
+                <div
+                  key={group.domain}
+                  className="p-3 rounded-lg bg-[#FAF8F4] border border-[#E6E1D6] space-y-2"
+                >
+                  <p className="text-xs font-semibold text-[#1B2420]">
+                    {group.title}（{group.list.length}）
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {group.list.map((kw) => {
+                      const isLearned = group.learned.has(kw);
+                      return (
+                        <span
+                          key={kw}
+                          className={`inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded border ${
+                            isLearned
+                              ? 'bg-[#EAF4EE] border-[#B6D7C2] text-[#1E4D3B] font-medium'
+                              : 'bg-white border-[#E2DDD3] text-[#1B2420]'
+                          }`}
+                        >
+                          <span>{kw}</span>
+                          {isLearned && (
+                            <button
+                              type="button"
+                              disabled={kwBusy}
+                              onClick={() => handleDeleteKeyword(group.domain, kw)}
+                              className="text-[#1E4D3B]/70 hover:text-[#B42318] leading-none"
+                              title="移除动态规则词"
+                            >
+                              ×
+                            </button>
+                          )}
+                        </span>
+                      );
+                    })}
+                  </div>
+                  <div className="flex items-center gap-1.5 pt-1">
+                    <input
+                      type="text"
+                      value={group.inputVal}
+                      onChange={(e) => group.setInputVal(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleAddKeyword(group.domain);
+                        }
+                      }}
+                      placeholder={group.placeholder}
+                      className="flex-1 rounded-md border border-[#D8D1C4] bg-white px-2.5 py-1 text-[11px] text-[#1B2420] focus:outline-none focus:border-[#1E4D3B]"
+                    />
+                    <button
+                      type="button"
+                      disabled={kwBusy || !group.inputVal.trim()}
+                      onClick={() => handleAddKeyword(group.domain)}
+                      className="px-2.5 py-1 text-[11px] font-medium rounded-md bg-[#1E4D3B] text-white hover:bg-[#173D2F] disabled:opacity-50 whitespace-nowrap"
+                    >
+                      + 添加
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+            {kwMsg && (
+              <p className="text-[11px] text-[#1E4D3B] bg-[#EAF4EE] border border-[#B6D7C2] rounded-md px-2.5 py-1.5">
+                {kwMsg}
+              </p>
+            )}
+
+            <div className="p-3 rounded-lg bg-[#FAF8F4] border border-[#E6E1D6] space-y-2">
+              <p className="text-xs font-semibold text-[#1B2420]">
+                安全用药与毒性提醒规则（{health.runtimeRules.safetyRules.length} 组）
+              </p>
+              <div className="space-y-1.5">
+                {health.runtimeRules.safetyRules.map((rule, idx) => (
+                  <div key={idx} className="text-[11px] text-[#5A6760] leading-relaxed">
+                    <span className="font-medium text-[#1B2420]">
+                      [{rule.keywords.join(' / ')}]：
+                    </span>
+                    {rule.warning}
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        ) : (
+          <p className="text-xs text-[#5A6760]">
+            当前处于未连接后端状态，连接 FastAPI 后将自动展示实时生效的混合检索权重、视频 GIF 抽帧参数、安全词表与动态领域词表。
+          </p>
+        )}
       </section>
     </div>
   );

@@ -16,7 +16,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.agent_graph import run_caremate_agent
+from app.agent_graph import (
+    add_domain_keyword,
+    delete_domain_keyword,
+    get_runtime_rules_summary,
+    run_caremate_agent,
+)
 from app.bilibili import (
     generate_bili_qrcode,
     get_bilibili_video_details,
@@ -37,6 +42,7 @@ from app.schemas import (
     BilibiliIngestRequest,
     ChatStreamRequest,
     CreateKbNoteRequest,
+    DomainKeywordRequest,
     SettingsUpdateRequest,
     TestEndpointsRequest,
     ToggleKbItemRequest,
@@ -118,6 +124,7 @@ async def health() -> Dict[str, Any]:
         "gradioMounted": False,
         "baiduVisionConfigured": is_baidu_vision_configured(),
         "asrPipeline": get_asr_pipeline_status(),
+        "runtimeRules": get_runtime_rules_summary(),
     }
 
 
@@ -213,22 +220,48 @@ async def get_kb_items(
 
 @app.post("/api/kb/notes")
 async def create_kb_note(payload: CreateKbNoteRequest) -> Dict[str, Any]:
+    is_diagnosis_archive = (
+        payload.collection == "case_memory"
+        or payload.title.startswith("诊断归档")
+        or (payload.source_label or "") == "Agent 最优解归档"
+    )
+    target_collection = payload.collection
+    source_label = payload.source_label
+
+    if is_diagnosis_archive:
+        has_evidence = bool(
+            payload.verified_citations
+            and any(str(c).strip() for c in payload.verified_citations)
+        )
+        if payload.feedback != "positive" and not has_evidence:
+            raise HTTPException(
+                status_code=400,
+                detail="写入门控拦截：历史诊断记录必须经过用户显式确认（feedback=positive）或具备权威引用证据链才允许入库。",
+            )
+        # Always isolate session diagnosis archives away from core authoritative collections
+        target_collection = "case_memory"
+        source_label = (
+            "已核验历史诊断"
+            if (payload.feedback == "positive" and has_evidence)
+            else "[历史诊断记录 - 未经人工核验]"
+        )
+
     items = await asyncio.to_thread(
         kb_store.add_chunks,
         payload.title,
         payload.content,
         payload.domain,
-        payload.collection,
+        target_collection,
         payload.chapter,
         payload.citation,
-        payload.source_label,
+        source_label,
         payload.chunk_tokens,
     )
     return {
         "ok": True,
         "chunksCreated": len(items),
         "items": items,
-        "message": f"已成功写入 {len(items)} 个知识分块",
+        "message": f"已成功写入 {target_collection}（{len(items)} 个知识分块）",
     }
 
 
@@ -420,6 +453,28 @@ async def bili_ingest(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@app.post("/api/rules/keywords")
+async def create_domain_keyword(payload: DomainKeywordRequest) -> Dict[str, Any]:
+    try:
+        summary = await asyncio.to_thread(
+            add_domain_keyword, payload.domain, payload.keyword
+        )
+        return {"ok": True, "domainKeywords": summary}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/rules/keywords")
+async def remove_domain_keyword(
+    domain: str = Query(...), keyword: str = Query(...)
+) -> Dict[str, Any]:
+    try:
+        summary = await asyncio.to_thread(delete_domain_keyword, domain, keyword)
+        return {"ok": True, "domainKeywords": summary}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.get("/api/tieba/search")
 async def tieba_search(
     keyword: str, platform: str = "all", domain: str = "auto"
@@ -429,6 +484,11 @@ async def tieba_search(
     )
     return {"items": items}
 
+
+# Mount local media directory for extracted video keyframes & GIFs
+_MEDIA_DIR = PROJECT_ROOT / "media"
+_MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/api/media", StaticFiles(directory=str(_MEDIA_DIR)), name="media")
 
 # Mount built frontend if web/dist exists
 _DIST_DIR = PROJECT_ROOT / "web" / "dist"
